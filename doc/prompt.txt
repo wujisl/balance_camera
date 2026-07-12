@@ -1,0 +1,59 @@
+# 任务
+帮我为一个基于 ESP32-S3-WROOM-1U + GC2145 摄像头传感器的 Hiwonder ESP32-CAM carrier board V1.0 创建一个 PlatformIO + Arduino 框架的摄像头测试工程。
+
+# 已确定的硬件参数
+
+## 主控
+- 芯片：ESP32-S3（ESP32-S3-WROOM-1U）
+- Flash：最大可选 16 MB（先按 8 MB 通用配置，若后续确认是 16 MB 再改）
+- PSRAM：最大可选 16 MB（必须启用 PSRAM，因为图像缓存需要）
+- USB：TypeC CDC 串口
+- 天线：外接天线
+- 确定封装就是N8R8
+
+## 摄像头传感器
+- 型号：GC2145
+- 有效像素：1616 × 1232（UXGA，2MP）
+- 接口：8-bit 并行 DVP（ESP32-S3 使用 DVP，不是 MIPI）
+- I2C/SCCB 地址：7-bit 0x3C（写 0x78 / 读 0x79）
+- 控制信号：
+  - PWDN：power down，高有效
+  - RESETB：复位，低有效
+  - MCLK：传感器主时钟输入
+  - SBCL / SBDA：I2C 时钟 / 数据
+  - VSYNC、HSYNC/HREF、PCLK
+  - D0 ~ D7：8-bit 图像数据
+
+## 供电
+- 模块输入电源至少 5V 2A，否则图像可能出现水纹。
+
+# 开发环境
+- VS Code + PlatformIO IDE
+- framework = arduino
+- board = esp32-s3-devkitc-1（通用 ESP32-S3 定义）
+- 必须启用：
+  - USB CDC：-DARDUINO_USB_CDC_ON_BOOT=1, -DARDUINO_USB_MODE=1
+  - PSRAM：-DBOARD_HAS_PSRAM
+  - memory_type = qio_opi
+  - flash_mode = qio
+
+# 需要完成的内容
+
+
+2. 在 `camera_pins.h` 中定义 GC2145 的引脚映射：
+- 由于 Hiwounder 官方 PDF 没有给出 GPIO 走线表，请先按常见 ESP32-S3-CAM 载板默认映射给出一版；
+- 并在代码注释里明确标注「以下引脚需根据实际载板原理图/丝印核对」；
+- 如果用户后续提供具体 GPIO 表，再替换。
+
+3. 在 `main.cpp` 中实现：
+- 包含 `<esp_camera.h>` 和 `<Arduino.h>`；
+- 配置 `camera_config_t`，sensor 类型选择 GC2145（如果 esp_camera.h 当前版本支持；若不支持，请给出替代方案，例如使用 OV2640 驱动兼容模式或建议升级 esp32-camera 库）；
+- 初始化摄像头并检测 PSRAM；
+- 抓取一帧图像；
+- 通过 USB CDC 串口打印：
+  - 摄像头初始化成功/失败
+  - 图像宽度、高度、格式、JPEG 大小
+  - PSRAM 总大小与可用大小
+- 可选：开启 Wi-Fi 做 HTTP 图传（作为第二阶段，第一阶段只要求串口打印即可）。
+
+4. 帮我撰写platform的ini文件，符合我的实际硬件情况
