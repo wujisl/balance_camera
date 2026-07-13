@@ -24,16 +24,17 @@ import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import urljoin
 
 import cv2
 import numpy as np
 import requests
-from PyQt5.QtCore import QThread, pyqtSignal, Qt
+from PyQt5.QtCore import QThread, pyqtSignal, Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QLineEdit, QSpinBox, QTabWidget,
+    QLabel, QPushButton, QLineEdit, QSpinBox, QDoubleSpinBox, QTabWidget,
     QTextEdit, QGroupBox, QGridLayout, QFileDialog, QMessageBox,
     QSplitter, QComboBox, QCheckBox
 )
@@ -422,6 +423,148 @@ class UdpStreamWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# 主板 Wi-Fi 遥测：独立端口与线程，不影响相机 UDP 图像流。
+# ---------------------------------------------------------------------------
+class BalanceTelemetryWorker(QThread):
+    telemetry_ready = pyqtSignal(dict)
+    ack_received = pyqtSignal(str)
+    console_line_received = pyqtSignal(str)
+    info_updated = pyqtSignal(str)
+    error_occurred = pyqtSignal(str)
+
+    def __init__(self, local_port: int, board_ip: str, command_port: int):
+        super().__init__()
+        self.local_port = local_port
+        self.board_ip = board_ip
+        self.command_port = command_port
+        self.running = False
+        self.sock = None
+        self._command_lock = threading.Lock()
+        self._pending_commands = []
+
+    def queue_command(self, command: bytes):
+        if not command:
+            return
+        with self._command_lock:
+            self._pending_commands.append(command)
+
+    def stop(self):
+        self.running = False
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def run(self):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", self.local_port))
+            sock.settimeout(0.10)
+            self.sock = sock
+        except OSError as e:
+            self.error_occurred.emit(f"主板 UDP 绑定失败：{e}")
+            return
+
+        self.running = True
+        try:
+            # Register this bound UDP port before waiting for telemetry.
+            # Unicast avoids broadcast packets being filtered by some Wi-Fi drivers.
+            sock.sendto(b"H\n", (self.board_ip, self.command_port))
+        except OSError as e:
+            self.error_occurred.emit(f"主板 UDP 订阅发送失败：{e}")
+        self.info_updated.emit(
+            f"主板调试已监听 UDP {self.local_port}，命令发送至 {self.board_ip}:{self.command_port}"
+        )
+        received_count = 0
+        rate_started = time.monotonic()
+        last_subscription_time = 0.0
+        has_received_telemetry = False
+        try:
+            while self.running:
+                now = time.monotonic()
+                if now - last_subscription_time >= 1.0:
+                    try:
+                        sock.sendto(b"H\n", (self.board_ip, self.command_port))
+                    except OSError as e:
+                        self.error_occurred.emit(f"主板 UDP 订阅发送失败：{e}")
+                    last_subscription_time = now
+                with self._command_lock:
+                    pending = self._pending_commands
+                    self._pending_commands = []
+                for command in pending:
+                    try:
+                        sock.sendto(command, (self.board_ip, self.command_port))
+                    except OSError as e:
+                        self.error_occurred.emit(f"主板 UDP 命令发送失败：{e}")
+
+                try:
+                    data, _ = sock.recvfrom(600)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                text = data.decode("ascii", errors="replace").strip()
+                if text.startswith("T,"):
+                    telemetry = self._parse_telemetry(text)
+                    if telemetry is None:
+                        continue
+                    if not has_received_telemetry:
+                        has_received_telemetry = True
+                        self.info_updated.emit(
+                            f"已收到首个主板遥测包，序号 {telemetry['sequence']}"
+                        )
+                    received_count += 1
+                    now = time.monotonic()
+                    if now - rate_started >= 1.0:
+                        telemetry["rx_hz"] = received_count / (now - rate_started)
+                        received_count = 0
+                        rate_started = now
+                    self.telemetry_ready.emit(telemetry)
+                elif text.startswith("A,"):
+                    self.ack_received.emit(text)
+                elif text.startswith("L,"):
+                    parts = text.split(",", 2)
+                    if len(parts) == 3:
+                        self.console_line_received.emit(parts[2])
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self.info_updated.emit("主板调试 UDP 已停止")
+
+    @staticmethod
+    def _parse_telemetry(text: str):
+        parts = text.split(",")
+        if len(parts) != 31 or parts[0] != "T" or parts[1] != "1":
+            return None
+        try:
+            values = [float(value) for value in parts[7:]]
+            return {
+                "sequence": int(parts[2]), "timestamp_ms": int(parts[3]),
+                "state": int(parts[4]), "fault": int(parts[5]), "imu_valid": int(parts[6]),
+                "pitch": values[0], "pitch_rate": values[1], "accel_pitch": values[2],
+                "accel_x": values[3], "accel_y": values[4], "accel_z": values[5],
+                "gyro_x": values[6], "gyro_y": values[7], "gyro_z": values[8],
+                "target_speed": values[9], "filtered_speed": values[10], "speed_error": values[11],
+                "pitch_offset": values[12], "turn": values[13],
+                "motor_left": values[14], "motor_right": values[15],
+                "balance_kp": values[16], "balance_ki": values[17], "balance_kd": values[18],
+                "balance_trim": values[19], "speed_kp": values[20], "speed_ki": values[21],
+                "max_motor": values[22], "max_pitch": values[23],
+            }
+        except ValueError:
+            return None
+
+
+# ---------------------------------------------------------------------------
 # 主窗口
 # ---------------------------------------------------------------------------
 class MainWindow(QMainWindow):
@@ -536,6 +679,7 @@ class MainWindow(QMainWindow):
         proc_layout.addWidget(self.proc_label)
         self.tabs.addTab(self.proc_tab, "算法处理")
 
+        self._build_balance_debug_tab()
         body_splitter.addWidget(self.tabs)
 
         # 参数面板
@@ -743,6 +887,129 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     # 样式
     # -----------------------------------------------------------------------
+    def _build_balance_debug_tab(self):
+        self.balance_worker = None
+        self.balance_command_sequence = 0
+        self.balance_last_received_monotonic = None
+        self.balance_rx_hz = 0.0
+        self.balance_console_log_file = None
+        self.balance_console_log_path = None
+        self.balance_age_timer = QTimer(self)
+        self.balance_age_timer.setInterval(100)
+        self.balance_age_timer.timeout.connect(self._update_balance_packet_age)
+        self.balance_tab = QWidget()
+        layout = QVBoxLayout(self.balance_tab)
+
+        connection_group = QGroupBox("主板 Wi-Fi / UDP 连接")
+        connection_grid = QGridLayout(connection_group)
+        connection_grid.addWidget(QLabel("主板 IP:"), 0, 0)
+        self.balance_ip_edit = QLineEdit("192.168.4.1")
+        self.balance_ip_edit.setFixedWidth(140)
+        connection_grid.addWidget(self.balance_ip_edit, 0, 1)
+        connection_grid.addWidget(QLabel("本地遥测端口:"), 0, 2)
+        self.balance_local_port = QSpinBox()
+        self.balance_local_port.setRange(1024, 65535)
+        self.balance_local_port.setValue(9000)
+        connection_grid.addWidget(self.balance_local_port, 0, 3)
+        connection_grid.addWidget(QLabel("主板命令端口:"), 0, 4)
+        self.balance_command_port = QSpinBox()
+        self.balance_command_port.setRange(1024, 65535)
+        self.balance_command_port.setValue(9001)
+        connection_grid.addWidget(self.balance_command_port, 0, 5)
+        self.btn_balance_connect = QPushButton("连接主板")
+        self.btn_balance_connect.clicked.connect(self.start_balance_debug)
+        connection_grid.addWidget(self.btn_balance_connect, 0, 6)
+        self.btn_balance_disconnect = QPushButton("断开")
+        self.btn_balance_disconnect.clicked.connect(self.stop_balance_debug)
+        self.btn_balance_disconnect.setEnabled(False)
+        connection_grid.addWidget(self.btn_balance_disconnect, 0, 7)
+        self.lbl_balance_link = QLabel("未连接")
+        self.lbl_balance_link.setStyleSheet("color: #666;")
+        connection_grid.addWidget(self.lbl_balance_link, 1, 0, 1, 8)
+        self.btn_balance_arm = QPushButton("启动平衡")
+        self.btn_balance_arm.clicked.connect(self.request_balance_arm)
+        self.btn_balance_arm.setEnabled(False)
+        connection_grid.addWidget(self.btn_balance_arm, 2, 0, 1, 3)
+        self.btn_balance_stop = QPushButton("停止平衡")
+        self.btn_balance_stop.setObjectName("stop")
+        self.btn_balance_stop.clicked.connect(self.request_balance_stop)
+        self.btn_balance_stop.setEnabled(False)
+        connection_grid.addWidget(self.btn_balance_stop, 2, 3, 1, 3)
+        connection_grid.addWidget(QLabel("启动仍需通过主板自检、IMU 与姿态角安全校验。"), 2, 6, 1, 2)
+        layout.addWidget(connection_group)
+
+        live_group = QGroupBox("实时状态")
+        live_grid = QGridLayout(live_group)
+        self.balance_value_labels = {}
+        status_fields = [
+            ("state", "安全状态"), ("fault", "故障"), ("imu", "IMU"),
+            ("pitch", "俯仰角 (°)"), ("pitch_rate", "俯仰角速度 (°/s)"),
+            ("accel_pitch", "加速度姿态角 (°)"),
+            ("accel", "加速度 g (X,Y,Z)"), ("gyro", "陀螺仪 °/s (X,Y,Z)"),
+            ("speed", "目标 / 实际速度 (m/s)"), ("speed_error", "速度误差 (m/s)"),
+            ("pitch_offset", "速度环俯角输出 (°)"), ("turn", "转向量"),
+            ("motor", "左右电机输出"), ("packet", "包序号 / 包龄 / 频率"),
+        ]
+        for index, (key, title) in enumerate(status_fields):
+            row, column = divmod(index, 3)
+            live_grid.addWidget(QLabel(f"{title}:"), row, column * 2)
+            value_label = QLabel("-")
+            value_label.setMinimumWidth(145)
+            self.balance_value_labels[key] = value_label
+            live_grid.addWidget(value_label, row, column * 2 + 1)
+        layout.addWidget(live_group)
+
+        tuning_group = QGroupBox("在线 PID / PI 参数（仅调参，不含启动、急停、速度或转向命令）")
+        tuning_grid = QGridLayout(tuning_group)
+        self.balance_tuning_spins = {}
+        tuning_fields = [
+            ("balance_kp", "角度 Kp", 18.0 / 255.0, 5),
+            ("balance_ki", "角度 Ki", 0.0, 5),
+            ("balance_kd", "角度 Kd", 0.9 / 255.0, 5),
+            ("balance_trim", "平衡点 Trim (°)", -0.8, 3),
+            ("speed_kp", "速度 Kp", 0.02, 5),
+            ("speed_ki", "速度 Ki", 0.0001, 6),
+            ("max_motor", "最大电机输出 (0–1)", 0.35, 3),
+            ("max_pitch", "最大俯仰偏置 (°)", 6.0, 2),
+        ]
+        for index, (key, title, value, decimals) in enumerate(tuning_fields):
+            row, column = divmod(index, 3)
+            tuning_grid.addWidget(QLabel(title + ":"), row, column * 2)
+            spin = QDoubleSpinBox()
+            spin.setDecimals(decimals)
+            if key == "balance_trim":
+                spin.setRange(-20.0, 20.0)
+                spin.setSingleStep(0.05)
+            elif key == "max_motor":
+                spin.setRange(0.0, 1.0)
+                spin.setSingleStep(0.01)
+            elif key == "max_pitch":
+                spin.setRange(0.0, 15.0)
+                spin.setSingleStep(0.1)
+            else:
+                spin.setRange(0.0, 100.0)
+                spin.setSingleStep(0.0001 if key == "speed_ki" else 0.001)
+            spin.setValue(value)
+            spin.setMinimumWidth(120)
+            self.balance_tuning_spins[key] = spin
+            tuning_grid.addWidget(spin, row, column * 2 + 1)
+        self.btn_apply_balance_tuning = QPushButton("应用全部参数")
+        self.btn_apply_balance_tuning.clicked.connect(self.apply_balance_tuning)
+        self.btn_apply_balance_tuning.setEnabled(False)
+        tuning_grid.addWidget(self.btn_apply_balance_tuning, 3, 0, 1, 6)
+        layout.addWidget(tuning_group)
+
+        console_group = QGroupBox("主板串口日志镜像")
+        console_layout = QVBoxLayout(console_group)
+        self.balance_console_log = QTextEdit()
+        self.balance_console_log.setReadOnly(True)
+        self.balance_console_log.setMaximumHeight(200)
+        self.balance_console_log.document().setMaximumBlockCount(500)
+        console_layout.addWidget(self.balance_console_log)
+        layout.addWidget(console_group)
+        layout.addStretch()
+        self.tabs.addTab(self.balance_tab, "主板调试")
+
     def _apply_styles(self):
         self.setStyleSheet("""
             QMainWindow {
@@ -784,6 +1051,205 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     # 事件回调
     # -----------------------------------------------------------------------
+    def start_balance_debug(self):
+        self.stop_balance_debug()
+        self._start_balance_console_file()
+        self.balance_worker = BalanceTelemetryWorker(
+            self.balance_local_port.value(), self.balance_ip_edit.text().strip(),
+            self.balance_command_port.value()
+        )
+        self.balance_worker.telemetry_ready.connect(self.on_balance_telemetry)
+        self.balance_worker.ack_received.connect(self.on_balance_ack)
+        self.balance_worker.console_line_received.connect(self.on_balance_console_line)
+        self.balance_worker.info_updated.connect(self.log)
+        self.balance_worker.error_occurred.connect(self.on_error)
+        self.balance_worker.start()
+        self.balance_age_timer.start()
+        self.btn_balance_connect.setEnabled(False)
+        self.btn_balance_disconnect.setEnabled(True)
+        self.btn_apply_balance_tuning.setEnabled(True)
+        self.btn_balance_stop.setEnabled(True)
+        self.btn_balance_arm.setEnabled(False)
+        self.balance_ip_edit.setEnabled(False)
+        self.balance_local_port.setEnabled(False)
+        self.balance_command_port.setEnabled(False)
+        self.lbl_balance_link.setText("等待主板遥测...")
+        self.lbl_balance_link.setStyleSheet("color: #b36b00;")
+
+    def stop_balance_debug(self):
+        if self.balance_worker is not None:
+            self.balance_worker.stop()
+            self.balance_worker.wait(1000)
+            self.balance_worker = None
+        if hasattr(self, "balance_age_timer"):
+            self.balance_age_timer.stop()
+        if hasattr(self, "btn_balance_connect"):
+            self.btn_balance_connect.setEnabled(True)
+            self.btn_balance_disconnect.setEnabled(False)
+            self.btn_apply_balance_tuning.setEnabled(False)
+            self.btn_balance_arm.setEnabled(False)
+            self.btn_balance_stop.setEnabled(False)
+            self.balance_ip_edit.setEnabled(True)
+            self.balance_local_port.setEnabled(True)
+            self.balance_command_port.setEnabled(True)
+            self.lbl_balance_link.setText("未连接")
+            self.lbl_balance_link.setStyleSheet("color: #666;")
+        self._close_balance_console_file()
+
+    def _start_balance_console_file(self):
+        """Create one UTF-8 text file for every mainboard debug connection."""
+        self._close_balance_console_file()
+        try:
+            log_directory = Path(__file__).resolve().parent / "log"
+            log_directory.mkdir(parents=True, exist_ok=True)
+            name = datetime.now().strftime("mainboard_serial_%Y%m%d_%H%M%S.txt")
+            self.balance_console_log_path = log_directory / name
+            self.balance_console_log_file = self.balance_console_log_path.open(
+                "a", encoding="utf-8", buffering=1
+            )
+            self.balance_console_log_file.write(
+                f"# 主板串口日志镜像开始 {datetime.now().isoformat(timespec='seconds')}\n"
+                f"# 目标主板 {self.balance_ip_edit.text().strip()}:"
+                f"{self.balance_command_port.value()} 、本地接收端口 {self.balance_local_port.value()}\n"
+            )
+        except OSError as error:
+            self.balance_console_log_file = None
+            self.balance_console_log_path = None
+            self.log(f"[ERROR] 主板串口日志文件无法创建：{error}")
+
+    def _close_balance_console_file(self):
+        if self.balance_console_log_file is None:
+            return
+        try:
+            self.balance_console_log_file.write(
+                f"# 主板串口日志镜像结束 {datetime.now().isoformat(timespec='seconds')}\n"
+            )
+            self.balance_console_log_file.close()
+        except OSError:
+            pass
+        finally:
+            self.balance_console_log_file = None
+            self.balance_console_log_path = None
+
+    def apply_balance_tuning(self):
+        if self.balance_worker is None:
+            self.log("请先连接主板 Wi-Fi 调试端口")
+            return
+        command_fields = [
+            ("balance", "kp", "balance_kp"), ("balance", "ki", "balance_ki"),
+            ("balance", "kd", "balance_kd"), ("balance", "trim", "balance_trim"),
+            ("speed", "kp", "speed_kp"), ("speed", "ki", "speed_ki"),
+            ("balance", "max_motor", "max_motor"), ("speed", "max_pitch", "max_pitch"),
+        ]
+        for domain, parameter, key in command_fields:
+            self.balance_command_sequence += 1
+            value = self.balance_tuning_spins[key].value()
+            command = f"P,{self.balance_command_sequence},{domain},{parameter},{value:.7f}\n"
+            self.balance_worker.queue_command(command.encode("ascii"))
+        self.log("已发送 PID / PI、平衡点 Trim 与输出限幅参数，等待主板 ACK 与遥测回读")
+
+    def request_balance_arm(self):
+        if self.balance_worker is None:
+            self.log("请先连接主板 Wi-Fi 调试端口")
+            return
+        answer = QMessageBox.question(
+            self, "确认启动平衡",
+            "确认小车已放在安全地面、周围无人且姿态接近直立？\n"
+            "主板仍会执行自检、IMU 和姿态角校验。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._send_balance_control("ARM")
+
+    def request_balance_stop(self):
+        if self.balance_worker is None:
+            return
+        self._send_balance_control("STOP")
+
+    def _send_balance_control(self, action: str):
+        self.balance_command_sequence += 1
+        command = f"C,{self.balance_command_sequence},{action}\n"
+        self.balance_worker.queue_command(command.encode("ascii"))
+        self.log(f"已发送主板控制命令：{action}")
+
+    def on_balance_telemetry(self, telemetry: dict):
+        self.balance_last_received_monotonic = time.monotonic()
+        if "rx_hz" in telemetry:
+            self.balance_rx_hz = telemetry["rx_hz"]
+        state_names = ["BOOT", "SELF_TESTING", "STANDBY", "MANUAL_TEST", "BALANCING", "FAULT"]
+        fault_names = ["NONE", "SELF_TEST_FAILED", "IMU_UNHEALTHY", "PITCH_LIMIT_EXCEEDED"]
+        state = state_names[telemetry["state"]] if 0 <= telemetry["state"] < len(state_names) else "UNKNOWN"
+        fault = fault_names[telemetry["fault"]] if 0 <= telemetry["fault"] < len(fault_names) else "UNKNOWN"
+        value = self.balance_value_labels
+        value["state"].setText(state)
+        value["fault"].setText(fault)
+        value["imu"].setText("有效" if telemetry["imu_valid"] else "无效")
+        value["pitch"].setText(f"{telemetry['pitch']:.3f}")
+        value["pitch_rate"].setText(f"{telemetry['pitch_rate']:.3f}")
+        value["accel_pitch"].setText(f"{telemetry['accel_pitch']:.3f}")
+        value["accel"].setText(
+            f"{telemetry['accel_x']:.3f}, {telemetry['accel_y']:.3f}, {telemetry['accel_z']:.3f}"
+        )
+        value["gyro"].setText(
+            f"{telemetry['gyro_x']:.2f}, {telemetry['gyro_y']:.2f}, {telemetry['gyro_z']:.2f}"
+        )
+        value["speed"].setText(f"{telemetry['target_speed']:.3f} / {telemetry['filtered_speed']:.3f}")
+        value["speed_error"].setText(f"{telemetry['speed_error']:.3f}")
+        value["pitch_offset"].setText(f"{telemetry['pitch_offset']:.3f}")
+        value["turn"].setText(f"{telemetry['turn']:.3f}")
+        value["motor"].setText(f"{telemetry['motor_left']:.3f}, {telemetry['motor_right']:.3f}")
+        for key in self.balance_tuning_spins:
+            if not self.balance_tuning_spins[key].hasFocus():
+                self.balance_tuning_spins[key].setValue(telemetry[key])
+        self.lbl_balance_link.setText("已收到主板遥测")
+        self.lbl_balance_link.setStyleSheet("color: #16803c;")
+        # The PC may always submit an ARM request after telemetry is online.
+        # SafetyManager remains the sole authority that accepts it: this makes
+        # a rejected start diagnosable instead of leaving the button grey.
+        can_request_arm = self.balance_worker is not None
+        self.btn_balance_arm.setEnabled(can_request_arm)
+        if state == "STANDBY" and bool(telemetry["imu_valid"]):
+            self.btn_balance_arm.setToolTip("主板处于可启动状态；点击后仍由主板执行最终安全校验。")
+        else:
+            self.btn_balance_arm.setToolTip(
+                f"当前为 {state} / IMU {'有效' if telemetry['imu_valid'] else '无效'}；"
+                "可发送请求，但主板会按原有安全逻辑拒绝不满足条件的启动。"
+            )
+        self.btn_balance_stop.setEnabled(self.balance_worker is not None)
+        self._update_balance_packet_age(telemetry["sequence"])
+
+    def on_balance_ack(self, ack: str):
+        self.log(f"主板参数响应：{ack}")
+        if ack.endswith(",ERR,ARM_REJECTED"):
+            self.lbl_balance_link.setText("启动被主板拒绝：请查看安全状态、故障和 IMU 标志")
+            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+
+    def on_balance_console_line(self, line: str):
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        formatted_line = f"[{timestamp}] {line}"
+        self.balance_console_log.append(formatted_line)
+        if self.balance_console_log_file is not None:
+            try:
+                self.balance_console_log_file.write(formatted_line + "\n")
+            except OSError as error:
+                self.log(f"[ERROR] 主板串口日志写入失败：{error}")
+                self._close_balance_console_file()
+
+    def _update_balance_packet_age(self, sequence=None):
+        if self.balance_last_received_monotonic is None:
+            return
+        age_ms = (time.monotonic() - self.balance_last_received_monotonic) * 1000.0
+        if sequence is None:
+            previous = self.balance_value_labels["packet"].text().split(" / ")[0]
+            sequence = previous if previous != "-" else "-"
+        self.balance_value_labels["packet"].setText(
+            f"{sequence} / {age_ms:.0f} ms / {self.balance_rx_hz:.1f} Hz"
+        )
+        if age_ms > 1000.0:
+            self.lbl_balance_link.setText("遥测超时：请检查 Wi-Fi 与端口")
+            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+
     def _on_protocol_changed(self, index: int):
         is_http = (index in (0, 1))
         is_udp = (index == 2)
@@ -1009,6 +1475,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stop_worker()
+        self.stop_balance_debug()
         event.accept()
 
 

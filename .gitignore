@@ -8,6 +8,7 @@ doc/ESP32S3-Cam视觉模块
 .vscode/
 venv_host/
 tools/__pycache__/
+tools/log/*.txt
 **/__pycache__/
 *.py[cod]
 snapshot_*.jpg
