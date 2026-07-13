@@ -1,0 +1,15 @@
+[15:07:55.344] [TELEMETRY] pitch_deg=-1.71 accel_pitch_deg=-2.28 pitch_rate_dps=-1.40 accel_g=0.067,-0.006,1.014 gyro_dps=-1.31,-1.40,3.27 target_speed_mps=0.000 measured_speed_mps=0.001 speed_error_mps=-0.
+[15:07:55.628] [WIFI] H rx=13 from=192.168.4.2:9000 changed=0 stations=1
+[15:07:55.643] [TELEMETRY] pitch_deg=-1.45 accel_pitch_deg=-2.59 pitch_rate_dps=3.10 accel_g=0.071,0.072,0.998 gyro_dps=-8.37,3.10,2.11 target_speed_mps=0.000 measured_speed_mps=-0.000 speed_error_mps=0.000
+[15:07:55.643] [WIFI] TX ok=48 fail=0 seq=1628 bytes=184 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:07:56.228] [TELEMETRY] pitch_deg=-1.19 accel_pitch_deg=1.46 pitch_rate_dps=-5.53 accel_g=0.001,-0.032,1.003 gyro_dps=-1.91,-5.53,0.70 target_speed_mps=0.000 measured_speed_mps=-0.005 speed_error_mps=0.0
+[15:07:56.730] [TELEMETRY] pitch_deg=-1.01 accel_pitch_deg=-0.26 pitch_rate_dps=-2.09 accel_g=0.032,-0.027,1.046 gyro_dps=-2.15,-2.09,-0.93 target_speed_mps=0.000 measured_speed_mps=-0.000 speed_error_mps=0
+[15:07:56.730] [WIFI] TX ok=48 fail=0 seq=1676 bytes=184 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:07:57.157] [TELEMETRY] pitch_deg=-0.90 accel_pitch_deg=-2.66 pitch_rate_dps=1.19 accel_g=0.074,0.011,1.012 gyro_dps=-2.43,1.19,-0.67 target_speed_mps=0.000 measured_speed_mps=0.003 speed_error_mps=-0.00
+[15:07:57.662] [TELEMETRY] pitch_deg=-0.63 accel_pitch_deg=-1.58 pitch_rate_dps=3.19 accel_g=0.057,-0.041,1.061 gyro_dps=-1.37,3.19,-2.09 target_speed_mps=0.000 measured_speed_mps=0.001 speed_error_mps=-0.0
+[15:07:57.668] [WIFI] TX ok=48 fail=0 seq=1724 bytes=180 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:07:57.668] [WIFI] H rx=15 from=192.168.4.2:9000 changed=0 stations=1
+[15:07:58.231] [TELEMETRY] pitch_deg=-0.16 accel_pitch_deg=-0.75 pitch_rate_dps=-1.08 accel_g=0.038,0.017,0.974 gyro_dps=-0.09,-1.08,-0.11 target_speed_mps=0.000 measured_speed_mps=0.001 speed_error_mps=-0.
+[15:07:58.656] [TELEMETRY] pitch_deg=0.27 accel_pitch_deg=-0.45 pitch_rate_dps=1.76 accel_g=0.034,-0.020,1.006 gyro_dps=-3.39,1.76,-1.36 target_speed_mps=0.000 measured_speed_mps=-0.001 speed_error_mps=0.00
+[15:07:58.656] [WIFI] TX ok=48 fail=0 seq=1772 bytes=181 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:07:59.159] [TELEMETRY] pitch_deg=1.23 accel_pitch_deg=-0.83 pitch_rate_dps=6.56 accel_g=0.037,0.087,0.901 gyro_dps=-1.56,6.56,-0.23 target_speed_mps=0.000 measured_speed_mps=-0.000 speed_error_mps=0.000

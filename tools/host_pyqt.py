@@ -543,11 +543,14 @@ class BalanceTelemetryWorker(QThread):
     @staticmethod
     def _parse_telemetry(text: str):
         parts = text.split(",")
-        if len(parts) != 31 or parts[0] != "T" or parts[1] != "1":
+        if parts[0] != "T" or parts[1] not in ("1", "2"):
+            return None
+        version = int(parts[1])
+        if (version == 1 and len(parts) != 31) or (version == 2 and len(parts) != 35):
             return None
         try:
             values = [float(value) for value in parts[7:]]
-            return {
+            telemetry = {
                 "sequence": int(parts[2]), "timestamp_ms": int(parts[3]),
                 "state": int(parts[4]), "fault": int(parts[5]), "imu_valid": int(parts[6]),
                 "pitch": values[0], "pitch_rate": values[1], "accel_pitch": values[2],
@@ -560,6 +563,17 @@ class BalanceTelemetryWorker(QThread):
                 "balance_trim": values[19], "speed_kp": values[20], "speed_ki": values[21],
                 "max_motor": values[22], "max_pitch": values[23],
             }
+            if version == 2:
+                telemetry.update({
+                    "wheel_left_mps": values[24], "wheel_right_mps": values[25],
+                    "wheel_left_rpm": values[26], "wheel_right_rpm": values[27],
+                })
+            else:
+                telemetry.update({
+                    "wheel_left_mps": 0.0, "wheel_right_mps": 0.0,
+                    "wheel_left_rpm": 0.0, "wheel_right_rpm": 0.0,
+                })
+            return telemetry
         except ValueError:
             return None
 
@@ -936,7 +950,33 @@ class MainWindow(QMainWindow):
         self.btn_balance_stop.setEnabled(False)
         connection_grid.addWidget(self.btn_balance_stop, 2, 3, 1, 3)
         connection_grid.addWidget(QLabel("启动仍需通过主板自检、IMU 与姿态角安全校验。"), 2, 6, 1, 2)
+        self.btn_balance_reset = QPushButton("故障复位")
+        self.btn_balance_reset.clicked.connect(self.request_balance_reset)
+        self.btn_balance_reset.setEnabled(False)
+        connection_grid.addWidget(self.btn_balance_reset, 3, 0, 1, 3)
+        connection_grid.addWidget(QLabel("倒地后先扶正；复位只回到 STANDBY，仍需再次点击“启动平衡”。"), 3, 3, 1, 5)
         layout.addWidget(connection_group)
+
+        drive_group = QGroupBox("前进速度给定（仅平衡运行中）")
+        drive_grid = QGridLayout(drive_group)
+        drive_grid.addWidget(QLabel("目标前进速度 (m/s):"), 0, 0)
+        self.balance_drive_speed = QDoubleSpinBox()
+        self.balance_drive_speed.setRange(0.0, 0.25)
+        self.balance_drive_speed.setDecimals(3)
+        self.balance_drive_speed.setSingleStep(0.01)
+        self.balance_drive_speed.setValue(0.05)
+        self.balance_drive_speed.setToolTip("仅接受 0.000–0.250 m/s；主板会以 0.10 m/s² 斜坡改变速度给定。")
+        drive_grid.addWidget(self.balance_drive_speed, 0, 1)
+        self.btn_balance_drive = QPushButton("设置前进速度")
+        self.btn_balance_drive.clicked.connect(self.request_balance_drive)
+        self.btn_balance_drive.setEnabled(False)
+        drive_grid.addWidget(self.btn_balance_drive, 0, 2)
+        self.btn_balance_drive_zero = QPushButton("回到原地平衡")
+        self.btn_balance_drive_zero.clicked.connect(self.request_balance_drive_zero)
+        self.btn_balance_drive_zero.setEnabled(False)
+        drive_grid.addWidget(self.btn_balance_drive_zero, 0, 3)
+        drive_grid.addWidget(QLabel("启动后前 10 s 保持 0 m/s，随后缓升至 0.05 m/s；手动设置速度会接管自动计划，设置 0 可回到原地平衡。"), 1, 0, 1, 4)
+        layout.addWidget(drive_group)
 
         live_group = QGroupBox("实时状态")
         live_grid = QGridLayout(live_group)
@@ -946,9 +986,10 @@ class MainWindow(QMainWindow):
             ("pitch", "俯仰角 (°)"), ("pitch_rate", "俯仰角速度 (°/s)"),
             ("accel_pitch", "加速度姿态角 (°)"),
             ("accel", "加速度 g (X,Y,Z)"), ("gyro", "陀螺仪 °/s (X,Y,Z)"),
-            ("speed", "目标 / 实际速度 (m/s)"), ("speed_error", "速度误差 (m/s)"),
+            ("speed", "目标 / 编码器估计车体速度 (m/s)"), ("wheel_speed", "左右车轮线速度 (m/s)"),
+            ("wheel_rpm", "左右车轮转速 (RPM)"), ("speed_error", "速度误差 (m/s)"),
             ("pitch_offset", "速度环俯角输出 (°)"), ("turn", "转向量"),
-            ("motor", "左右电机输出"), ("packet", "包序号 / 包龄 / 频率"),
+            ("motor", "左右电机 PWM 输出"), ("packet", "包序号 / 包龄 / 频率"),
         ]
         for index, (key, title) in enumerate(status_fields):
             row, column = divmod(index, 3)
@@ -959,17 +1000,17 @@ class MainWindow(QMainWindow):
             live_grid.addWidget(value_label, row, column * 2 + 1)
         layout.addWidget(live_group)
 
-        tuning_group = QGroupBox("在线 PID / PI 参数（仅调参，不含启动、急停、速度或转向命令）")
+        tuning_group = QGroupBox("在线 PID / PI 参数")
         tuning_grid = QGridLayout(tuning_group)
         self.balance_tuning_spins = {}
         tuning_fields = [
-            ("balance_kp", "角度 Kp", 18.0 / 255.0, 5),
+            ("balance_kp", "角度 Kp", 0.15, 5),
             ("balance_ki", "角度 Ki", 0.0, 5),
-            ("balance_kd", "角度 Kd", 0.9 / 255.0, 5),
-            ("balance_trim", "平衡点 Trim (°)", -0.8, 3),
-            ("speed_kp", "速度 Kp", 0.02, 5),
-            ("speed_ki", "速度 Ki", 0.0001, 6),
-            ("max_motor", "最大电机输出 (0–1)", 0.35, 3),
+            ("balance_kd", "角度 Kd", 0.003, 5),
+            ("balance_trim", "平衡点 Trim (°)", -2.24, 3),
+            ("speed_kp", "速度 Kp", 3.0, 5),
+            ("speed_ki", "速度 Ki", 0.15, 6),
+            ("max_motor", "最大电机输出 (0–1)", 0.55, 3),
             ("max_pitch", "最大俯仰偏置 (°)", 6.0, 2),
         ]
         for index, (key, title, value, decimals) in enumerate(tuning_fields):
@@ -1070,6 +1111,9 @@ class MainWindow(QMainWindow):
         self.btn_apply_balance_tuning.setEnabled(True)
         self.btn_balance_stop.setEnabled(True)
         self.btn_balance_arm.setEnabled(False)
+        self.btn_balance_reset.setEnabled(False)
+        self.btn_balance_drive.setEnabled(False)
+        self.btn_balance_drive_zero.setEnabled(False)
         self.balance_ip_edit.setEnabled(False)
         self.balance_local_port.setEnabled(False)
         self.balance_command_port.setEnabled(False)
@@ -1089,6 +1133,9 @@ class MainWindow(QMainWindow):
             self.btn_apply_balance_tuning.setEnabled(False)
             self.btn_balance_arm.setEnabled(False)
             self.btn_balance_stop.setEnabled(False)
+            self.btn_balance_reset.setEnabled(False)
+            self.btn_balance_drive.setEnabled(False)
+            self.btn_balance_drive_zero.setEnabled(False)
             self.balance_ip_edit.setEnabled(True)
             self.balance_local_port.setEnabled(True)
             self.balance_command_port.setEnabled(True)
@@ -1167,11 +1214,50 @@ class MainWindow(QMainWindow):
             return
         self._send_balance_control("STOP")
 
+    def request_balance_reset(self):
+        if self.balance_worker is None:
+            return
+        answer = QMessageBox.question(
+            self, "确认故障复位",
+            "确认小车已扶正、车轮附近无人且 IMU 数据正常？\n"
+            "复位只会恢复到 STANDBY，不会直接启动电机。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if answer == QMessageBox.Yes:
+            self._send_balance_control("RESET")
+
     def _send_balance_control(self, action: str):
         self.balance_command_sequence += 1
         command = f"C,{self.balance_command_sequence},{action}\n"
         self.balance_worker.queue_command(command.encode("ascii"))
         self.log(f"已发送主板控制命令：{action}")
+
+    def request_balance_drive(self):
+        if self.balance_worker is None:
+            self.log("请先连接主板 Wi-Fi 调试端口")
+            return
+        speed_mps = self.balance_drive_speed.value()
+        if speed_mps > 0.0:
+            answer = QMessageBox.question(
+                self, "确认前进速度",
+                f"将目标速度设为 {speed_mps:.3f} m/s？\n"
+                "仅在小车已处于平衡状态、前方路径安全时继续。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self._send_balance_drive(speed_mps)
+
+    def request_balance_drive_zero(self):
+        if self.balance_worker is None:
+            return
+        self._send_balance_drive(0.0)
+
+    def _send_balance_drive(self, speed_mps: float):
+        self.balance_command_sequence += 1
+        command = f"C,{self.balance_command_sequence},DRIVE,{speed_mps:.3f}\n"
+        self.balance_worker.queue_command(command.encode("ascii"))
+        self.log(f"已发送前进速度给定：{speed_mps:.3f} m/s")
 
     def on_balance_telemetry(self, telemetry: dict):
         self.balance_last_received_monotonic = time.monotonic()
@@ -1195,6 +1281,12 @@ class MainWindow(QMainWindow):
             f"{telemetry['gyro_x']:.2f}, {telemetry['gyro_y']:.2f}, {telemetry['gyro_z']:.2f}"
         )
         value["speed"].setText(f"{telemetry['target_speed']:.3f} / {telemetry['filtered_speed']:.3f}")
+        value["wheel_speed"].setText(
+            f"{telemetry['wheel_left_mps']:.3f}, {telemetry['wheel_right_mps']:.3f}"
+        )
+        value["wheel_rpm"].setText(
+            f"{telemetry['wheel_left_rpm']:.1f}, {telemetry['wheel_right_rpm']:.1f}"
+        )
         value["speed_error"].setText(f"{telemetry['speed_error']:.3f}")
         value["pitch_offset"].setText(f"{telemetry['pitch_offset']:.3f}")
         value["turn"].setText(f"{telemetry['turn']:.3f}")
@@ -1217,12 +1309,29 @@ class MainWindow(QMainWindow):
                 "可发送请求，但主板会按原有安全逻辑拒绝不满足条件的启动。"
             )
         self.btn_balance_stop.setEnabled(self.balance_worker is not None)
+        self.btn_balance_reset.setEnabled(self.balance_worker is not None and state == "FAULT")
+        can_drive = self.balance_worker is not None and state == "BALANCING"
+        self.btn_balance_drive.setEnabled(can_drive)
+        self.btn_balance_drive_zero.setEnabled(can_drive)
+        if can_drive:
+            self.btn_balance_drive.setToolTip("主板会将目标速度平滑调整到设定值。")
+        else:
+            self.btn_balance_drive.setToolTip("请先让主板进入 BALANCING 状态。")
         self._update_balance_packet_age(telemetry["sequence"])
 
     def on_balance_ack(self, ack: str):
         self.log(f"主板参数响应：{ack}")
         if ack.endswith(",ERR,ARM_REJECTED"):
             self.lbl_balance_link.setText("启动被主板拒绝：请查看安全状态、故障和 IMU 标志")
+            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+        elif ack.endswith(",ERR,NOT_BALANCING"):
+            self.lbl_balance_link.setText("速度命令被拒绝：主板尚未处于 BALANCING 状态")
+            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+        elif ack.endswith(",ERR,SPEED_RANGE"):
+            self.lbl_balance_link.setText("速度命令被拒绝：允许范围为 0.000–0.250 m/s")
+            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+        elif ack.endswith(",ERR,RESET_REJECTED"):
+            self.lbl_balance_link.setText("故障复位被拒绝：请扶正小车并确认 IMU 有效后重试")
             self.lbl_balance_link.setStyleSheet("color: #c62828;")
 
     def on_balance_console_line(self, line: str):

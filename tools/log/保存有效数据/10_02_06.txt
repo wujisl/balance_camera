@@ -1,0 +1,13 @@
+[15:10:02.366] [TELEMETRY] pitch_deg=-1.55 accel_pitch_deg=-1.88 pitch_rate_dps=-4.15 accel_g=0.061,0.005,1.024 gyro_dps=-6.32,-4.15,-0.73 target_speed_mps=0.000 measured_speed_mps=-0.001 speed_error_mps=0.
+[15:10:02.838] [WIFI] TX ok=48 fail=0 seq=1139 bytes=179 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:10:02.862] [TELEMETRY] pitch_deg=-1.81 accel_pitch_deg=-2.50 pitch_rate_dps=-18.31 accel_g=0.072,0.003,1.029 gyro_dps=-3.68,-18.31,1.45 target_speed_mps=0.000 measured_speed_mps=-0.004 speed_error_mps=0
+[15:10:03.353] [TELEMETRY] pitch_deg=-1.64 accel_pitch_deg=-1.27 pitch_rate_dps=-1.97 accel_g=0.049,-0.016,1.015 gyro_dps=-1.94,-1.97,4.75 target_speed_mps=0.000 measured_speed_mps=-0.003 speed_error_mps=0.
+[15:10:03.841] [WIFI] TX ok=48 fail=0 seq=1187 bytes=184 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:10:03.846] [TELEMETRY] pitch_deg=-2.02 accel_pitch_deg=-1.85 pitch_rate_dps=8.14 accel_g=0.060,-0.031,1.019 gyro_dps=-1.08,8.14,-2.09 target_speed_mps=0.000 measured_speed_mps=0.001 speed_error_mps=-0.0
+[15:10:04.435] [TELEMETRY] pitch_deg=-2.58 accel_pitch_deg=-1.31 pitch_rate_dps=1.57 accel_g=0.050,-0.001,1.010 gyro_dps=-1.44,1.57,0.05 target_speed_mps=0.000 measured_speed_mps=-0.002 speed_error_mps=0.00
+[15:10:04.790] [WIFI] TX ok=48 fail=0 seq=1235 bytes=182 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:10:04.868] [WIFI] H rx=24 from=192.168.4.2:9000 changed=0 stations=1
+[15:10:04.869] [TELEMETRY] pitch_deg=-1.48 accel_pitch_deg=1.12 pitch_rate_dps=-1.97 accel_g=0.007,0.003,1.004 gyro_dps=-2.05,-1.97,6.08 target_speed_mps=0.000 measured_speed_mps=0.004 speed_error_mps=-0.00
+[15:10:05.439] [TELEMETRY] pitch_deg=-2.18 accel_pitch_deg=-1.93 pitch_rate_dps=-5.60 accel_g=0.061,-0.020,1.020 gyro_dps=-1.86,-5.60,0.06 target_speed_mps=0.000 measured_speed_mps=0.003 speed_error_mps=-0.
+[15:10:05.845] [WIFI] TX ok=48 fail=0 seq=1283 bytes=188 target=192.168.4.2:9000 send=OK sub=1 sta=1
+[15:10:06.011] [TELEMETRY] pitch_deg=-2.39 accel_pitch_deg=1.11 pitch_rate_dps=13.04 accel_g=0.007,-0.003,0.996 gyro_dps=-0.99,13.04,6.17 target_speed_mps=0.000 measured_speed_mps=-0.004 speed_error_mps=0.0
