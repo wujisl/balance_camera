@@ -23,8 +23,8 @@
  * 所有计算都在 ESP32-S3 上完成；输出图可再经 frame2jpg() 编码回传。
  */
 
-#include "vision_algorithm.h"
-#include "camera_pins.h"
+#include "vision/vision_algorithm.h"
+#include "config/camera_pins.h"
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <string.h>

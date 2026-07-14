@@ -21,7 +21,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_camera.h>
-#include "image_transmit.h"
+#include "transport/image_transmit.h"
 
 // -------------------------------------------------------------------------
 // Wi-Fi AP 配置

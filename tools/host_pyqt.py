@@ -11,13 +11,12 @@ ESP32-S3 + GC2145 平衡小车上位机（PyQt5）
 - 将 C++ 算法参数（流模式、灰度阈值、ROI）下发给 ESP32，由 ESP32 端执行算法
 - 显示 ESP32 C++ 算法处理后的效果（二值化掩膜 + 赛道中线）
 
-运行：
-    d:\workspace\balance_camera\venv_host\Scripts\python.exe tools/host_pyqt.py
 
 依赖：
     PyQt5, opencv-python, numpy, requests
 """
 
+import csv
 import socket
 import struct
 import sys
@@ -30,6 +29,10 @@ from urllib.parse import urljoin
 import cv2
 import numpy as np
 import requests
+from calibration.calibration_core import (
+    find_corners, render_checkerboard, save_result, solve_homography,
+    solve_intrinsics, write_cpp_header,
+)
 from PyQt5.QtCore import QThread, pyqtSignal, Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
@@ -429,6 +432,7 @@ class BalanceTelemetryWorker(QThread):
     telemetry_ready = pyqtSignal(dict)
     ack_received = pyqtSignal(str)
     console_line_received = pyqtSignal(str)
+    command_failed = pyqtSignal(int, str)
     info_updated = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
 
@@ -441,6 +445,7 @@ class BalanceTelemetryWorker(QThread):
         self.sock = None
         self._command_lock = threading.Lock()
         self._pending_commands = []
+        self._inflight_command = None
 
     def queue_command(self, command: bytes):
         if not command:
@@ -455,6 +460,62 @@ class BalanceTelemetryWorker(QThread):
                 self.sock.close()
             except OSError:
                 pass
+
+    @staticmethod
+    def _command_sequence(command: bytes):
+        try:
+            fields = command.decode("ascii").strip().split(",")
+            return int(fields[1]) if len(fields) >= 2 else None
+        except (UnicodeDecodeError, ValueError):
+            return None
+
+    def _service_command_queue(self, sock, now: float):
+        """串行下发命令并等待 ACK，避免 UDP 突发包被主板丢弃。"""
+        if self._inflight_command is not None:
+            elapsed = now - self._inflight_command["sent_at"]
+            if elapsed < 0.50:
+                return
+            if self._inflight_command["retries"] >= 3:
+                sequence = self._inflight_command["sequence"]
+                self.error_occurred.emit(f"主板命令超时：序号 {sequence}")
+                self.command_failed.emit(sequence if sequence is not None else -1, "TIMEOUT")
+                self._inflight_command = None
+                return
+            try:
+                sock.sendto(self._inflight_command["payload"], (self.board_ip, self.command_port))
+                self._inflight_command["retries"] += 1
+                self._inflight_command["sent_at"] = now
+            except OSError as e:
+                self.error_occurred.emit(f"主板 UDP 命令重发失败：{e}")
+            return
+
+        with self._command_lock:
+            command = self._pending_commands.pop(0) if self._pending_commands else None
+        if command is None:
+            return
+        try:
+            sock.sendto(command, (self.board_ip, self.command_port))
+            self._inflight_command = {
+                "sequence": self._command_sequence(command),
+                "payload": command,
+                "retries": 0,
+                "sent_at": now,
+            }
+        except OSError as e:
+            self.error_occurred.emit(f"主板 UDP 命令发送失败：{e}")
+
+    def _accept_ack(self, text: str):
+        if self._inflight_command is None:
+            return
+        fields = text.split(",", 3)
+        if len(fields) < 3:
+            return
+        try:
+            sequence = int(fields[1])
+        except ValueError:
+            return
+        if sequence == self._inflight_command["sequence"]:
+            self._inflight_command = None
 
     def run(self):
         try:
@@ -493,14 +554,7 @@ class BalanceTelemetryWorker(QThread):
                     except OSError as e:
                         self.error_occurred.emit(f"主板 UDP 订阅发送失败：{e}")
                     last_subscription_time = now
-                with self._command_lock:
-                    pending = self._pending_commands
-                    self._pending_commands = []
-                for command in pending:
-                    try:
-                        sock.sendto(command, (self.board_ip, self.command_port))
-                    except OSError as e:
-                        self.error_occurred.emit(f"主板 UDP 命令发送失败：{e}")
+                self._service_command_queue(sock, now)
 
                 try:
                     data, _ = sock.recvfrom(600)
@@ -527,6 +581,7 @@ class BalanceTelemetryWorker(QThread):
                         rate_started = now
                     self.telemetry_ready.emit(telemetry)
                 elif text.startswith("A,"):
+                    self._accept_ack(text)
                     self.ack_received.emit(text)
                 elif text.startswith("L,"):
                     parts = text.split(",", 2)
@@ -543,14 +598,14 @@ class BalanceTelemetryWorker(QThread):
     @staticmethod
     def _parse_telemetry(text: str):
         parts = text.split(",")
-        if parts[0] != "T" or parts[1] not in ("1", "2"):
+        if parts[0:2] not in (["T", "1"], ["T", "2"], ["T", "3"]):
             return None
-        version = int(parts[1])
-        if (version == 1 and len(parts) != 31) or (version == 2 and len(parts) != 35):
+        expected_fields = {"1": 31, "2": 33, "3": 40}[parts[1]]
+        if len(parts) != expected_fields:
             return None
         try:
             values = [float(value) for value in parts[7:]]
-            telemetry = {
+            return {
                 "sequence": int(parts[2]), "timestamp_ms": int(parts[3]),
                 "state": int(parts[4]), "fault": int(parts[5]), "imu_valid": int(parts[6]),
                 "pitch": values[0], "pitch_rate": values[1], "accel_pitch": values[2],
@@ -562,18 +617,16 @@ class BalanceTelemetryWorker(QThread):
                 "balance_kp": values[16], "balance_ki": values[17], "balance_kd": values[18],
                 "balance_trim": values[19], "speed_kp": values[20], "speed_ki": values[21],
                 "max_motor": values[22], "max_pitch": values[23],
+                "wheel_left": values[24] if parts[1] in ("2", "3") else None,
+                "wheel_right": values[25] if parts[1] in ("2", "3") else None,
+                "requested_pitch": values[26] if parts[1] == "3" else None,
+                "balance_pitch_error": values[27] if parts[1] == "3" else None,
+                "balance_p_term": values[28] if parts[1] == "3" else None,
+                "balance_i_term": values[29] if parts[1] == "3" else None,
+                "balance_d_term": values[30] if parts[1] == "3" else None,
+                "balance_motor_raw": values[31] if parts[1] == "3" else None,
+                "speed_invert": int(values[32]) if parts[1] == "3" else None,
             }
-            if version == 2:
-                telemetry.update({
-                    "wheel_left_mps": values[24], "wheel_right_mps": values[25],
-                    "wheel_left_rpm": values[26], "wheel_right_rpm": values[27],
-                })
-            else:
-                telemetry.update({
-                    "wheel_left_mps": 0.0, "wheel_right_mps": 0.0,
-                    "wheel_left_rpm": 0.0, "wheel_right_rpm": 0.0,
-                })
-            return telemetry
         except ValueError:
             return None
 
@@ -589,6 +642,9 @@ class MainWindow(QMainWindow):
 
         self.worker = None
         self.last_frame = None
+        self.intrinsic_samples = []
+        self.ground_samples = []
+        self.intrinsic_result = None
 
         self._build_ui()
         self._apply_styles()
@@ -694,6 +750,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.proc_tab, "算法处理")
 
         self._build_balance_debug_tab()
+        self._build_calibration_tab()
         body_splitter.addWidget(self.tabs)
 
         # 参数面板
@@ -904,10 +961,16 @@ class MainWindow(QMainWindow):
     def _build_balance_debug_tab(self):
         self.balance_worker = None
         self.balance_command_sequence = 0
+        self.balance_pending_tuning = {}
+        self.balance_pending_sequences = {}
+        self.balance_tuning_loaded = False
         self.balance_last_received_monotonic = None
+        self.balance_last_telemetry_sequence = None
+        self.balance_last_board_timestamp_ms = None
         self.balance_rx_hz = 0.0
-        self.balance_console_log_file = None
-        self.balance_console_log_path = None
+        self.speed_record_file = None
+        self.speed_record_writer = None
+        self.speed_record_path = None
         self.balance_age_timer = QTimer(self)
         self.balance_age_timer.setInterval(100)
         self.balance_age_timer.timeout.connect(self._update_balance_packet_age)
@@ -950,33 +1013,54 @@ class MainWindow(QMainWindow):
         self.btn_balance_stop.setEnabled(False)
         connection_grid.addWidget(self.btn_balance_stop, 2, 3, 1, 3)
         connection_grid.addWidget(QLabel("启动仍需通过主板自检、IMU 与姿态角安全校验。"), 2, 6, 1, 2)
-        self.btn_balance_reset = QPushButton("故障复位")
-        self.btn_balance_reset.clicked.connect(self.request_balance_reset)
-        self.btn_balance_reset.setEnabled(False)
-        connection_grid.addWidget(self.btn_balance_reset, 3, 0, 1, 3)
-        connection_grid.addWidget(QLabel("倒地后先扶正；复位只回到 STANDBY，仍需再次点击“启动平衡”。"), 3, 3, 1, 5)
-        layout.addWidget(connection_group)
 
-        drive_group = QGroupBox("前进速度给定（仅平衡运行中）")
-        drive_grid = QGridLayout(drive_group)
-        drive_grid.addWidget(QLabel("目标前进速度 (m/s):"), 0, 0)
-        self.balance_drive_speed = QDoubleSpinBox()
-        self.balance_drive_speed.setRange(0.0, 0.25)
-        self.balance_drive_speed.setDecimals(3)
-        self.balance_drive_speed.setSingleStep(0.01)
-        self.balance_drive_speed.setValue(0.05)
-        self.balance_drive_speed.setToolTip("仅接受 0.000–0.250 m/s；主板会以 0.10 m/s² 斜坡改变速度给定。")
-        drive_grid.addWidget(self.balance_drive_speed, 0, 1)
+        self.btn_balance_reset = QPushButton("重启主板")
+        self.btn_balance_reset.setObjectName("stop")
+        self.btn_balance_reset.setToolTip("等同按下主板 RESET：主板将立即重启，Wi-Fi 连接会暂时断开。")
+        self.btn_balance_reset.clicked.connect(self.request_board_reset)
+        self.btn_balance_reset.setEnabled(False)
+        connection_grid.addWidget(self.btn_balance_reset, 3, 0, 1, 2)
+
+        connection_grid.addWidget(QLabel("前进速度给定 (m/s):"), 3, 2)
+        self.spin_balance_drive_speed = QDoubleSpinBox()
+        self.spin_balance_drive_speed.setDecimals(3)
+        self.spin_balance_drive_speed.setRange(0.0, 0.250)
+        self.spin_balance_drive_speed.setSingleStep(0.010)
+        self.spin_balance_drive_speed.setValue(0.0)
+        self.spin_balance_drive_speed.setEnabled(False)
+        self.spin_balance_drive_speed.setToolTip("仅在 BALANCING 状态下可下发；主板会按 0.10 m/s² 斜坡改变给定")
+        connection_grid.addWidget(self.spin_balance_drive_speed, 3, 3)
         self.btn_balance_drive = QPushButton("设置前进速度")
-        self.btn_balance_drive.clicked.connect(self.request_balance_drive)
+        self.btn_balance_drive.clicked.connect(self.request_balance_drive_speed)
         self.btn_balance_drive.setEnabled(False)
-        drive_grid.addWidget(self.btn_balance_drive, 0, 2)
+        connection_grid.addWidget(self.btn_balance_drive, 3, 4, 1, 2)
         self.btn_balance_drive_zero = QPushButton("回到原地平衡")
         self.btn_balance_drive_zero.clicked.connect(self.request_balance_drive_zero)
         self.btn_balance_drive_zero.setEnabled(False)
-        drive_grid.addWidget(self.btn_balance_drive_zero, 0, 3)
-        drive_grid.addWidget(QLabel("启动后前 10 s 保持 0 m/s，随后缓升至 0.05 m/s；手动设置速度会接管自动计划，设置 0 可回到原地平衡。"), 1, 0, 1, 4)
-        layout.addWidget(drive_group)
+        connection_grid.addWidget(self.btn_balance_drive_zero, 3, 6, 1, 2)
+
+        connection_grid.addWidget(QLabel("自动路线:"), 4, 0)
+        self.cmb_route_direction = QComboBox()
+        self.cmb_route_direction.addItems(["左转（两次半圆）", "右转（两次半圆）"])
+        connection_grid.addWidget(self.cmb_route_direction, 4, 1, 1, 2)
+        self.spin_route_turn = QDoubleSpinBox()
+        self.spin_route_turn.setRange(0.01, 0.20)
+        self.spin_route_turn.setDecimals(3)
+        self.spin_route_turn.setSingleStep(0.01)
+        self.spin_route_turn.setValue(0.060)
+        self.spin_route_turn.setToolTip("转向混控量，需通过实际半径校准；轮距 0.20 m、目标半径 0.25 m")
+        connection_grid.addWidget(self.spin_route_turn, 4, 3)
+        self.btn_route_start = QPushButton("执行 2m-半圆-2m-半圆")
+        self.btn_route_start.clicked.connect(self.start_route)
+        self.btn_route_start.setEnabled(False)
+        connection_grid.addWidget(self.btn_route_start, 4, 4, 1, 2)
+        self.btn_route_cancel = QPushButton("取消路线")
+        self.btn_route_cancel.clicked.connect(self.cancel_route)
+        self.btn_route_cancel.setEnabled(False)
+        connection_grid.addWidget(self.btn_route_cancel, 4, 6)
+        self.lbl_route_status = QLabel("路线未运行")
+        connection_grid.addWidget(self.lbl_route_status, 5, 0, 1, 8)
+        layout.addWidget(connection_group)
 
         live_group = QGroupBox("实时状态")
         live_grid = QGridLayout(live_group)
@@ -986,10 +1070,10 @@ class MainWindow(QMainWindow):
             ("pitch", "俯仰角 (°)"), ("pitch_rate", "俯仰角速度 (°/s)"),
             ("accel_pitch", "加速度姿态角 (°)"),
             ("accel", "加速度 g (X,Y,Z)"), ("gyro", "陀螺仪 °/s (X,Y,Z)"),
-            ("speed", "目标 / 编码器估计车体速度 (m/s)"), ("wheel_speed", "左右车轮线速度 (m/s)"),
-            ("wheel_rpm", "左右车轮转速 (RPM)"), ("speed_error", "速度误差 (m/s)"),
+            ("speed", "目标 / 实际速度 (m/s)"), ("speed_error", "速度误差 (m/s)"),
+            ("wheel_speed", "左右车轮线速度 (m/s)"),
             ("pitch_offset", "速度环俯角输出 (°)"), ("turn", "转向量"),
-            ("motor", "左右电机 PWM 输出"), ("packet", "包序号 / 包龄 / 频率"),
+            ("motor", "左右电机输出"), ("packet", "包序号 / 包龄 / 频率"),
         ]
         for index, (key, title) in enumerate(status_fields):
             row, column = divmod(index, 3)
@@ -1000,17 +1084,17 @@ class MainWindow(QMainWindow):
             live_grid.addWidget(value_label, row, column * 2 + 1)
         layout.addWidget(live_group)
 
-        tuning_group = QGroupBox("在线 PID / PI 参数")
+        tuning_group = QGroupBox("在线 PID / PI 参数（仅调参，不含启动、急停、速度或转向命令）")
         tuning_grid = QGridLayout(tuning_group)
         self.balance_tuning_spins = {}
         tuning_fields = [
-            ("balance_kp", "角度 Kp", 0.15, 5),
+            ("balance_kp", "角度 Kp", 0.12, 5),
             ("balance_ki", "角度 Ki", 0.0, 5),
             ("balance_kd", "角度 Kd", 0.003, 5),
-            ("balance_trim", "平衡点 Trim (°)", -2.24, 3),
-            ("speed_kp", "速度 Kp", 3.0, 5),
+            ("balance_trim", "平衡点 Trim (°)", -2.09, 3),
+            ("speed_kp", "速度 Kp", 11.0, 5),
             ("speed_ki", "速度 Ki", 0.15, 6),
-            ("max_motor", "最大电机输出 (0–1)", 0.55, 3),
+            ("max_motor", "最大电机输出 (0–1)", 0.45, 3),
             ("max_pitch", "最大俯仰偏置 (°)", 6.0, 2),
         ]
         for index, (key, title, value, decimals) in enumerate(tuning_fields):
@@ -1034,10 +1118,18 @@ class MainWindow(QMainWindow):
             spin.setMinimumWidth(120)
             self.balance_tuning_spins[key] = spin
             tuning_grid.addWidget(spin, row, column * 2 + 1)
-        self.btn_apply_balance_tuning = QPushButton("应用全部参数")
+        self.btn_apply_balance_loop_tuning = QPushButton("应用平衡环参数")
+        self.btn_apply_balance_loop_tuning.setToolTip(
+            "仅下发角度 Kp/Ki/Kd、平衡点 Trim 与最大电机输出，不改动速度环参数"
+        )
+        self.btn_apply_balance_loop_tuning.clicked.connect(self.apply_balance_loop_tuning)
+        self.btn_apply_balance_loop_tuning.setEnabled(False)
+        tuning_grid.addWidget(self.btn_apply_balance_loop_tuning, 3, 0, 1, 3)
+
+        self.btn_apply_balance_tuning = QPushButton("应用全部参数（含速度环）")
         self.btn_apply_balance_tuning.clicked.connect(self.apply_balance_tuning)
         self.btn_apply_balance_tuning.setEnabled(False)
-        tuning_grid.addWidget(self.btn_apply_balance_tuning, 3, 0, 1, 6)
+        tuning_grid.addWidget(self.btn_apply_balance_tuning, 3, 3, 1, 3)
         layout.addWidget(tuning_group)
 
         console_group = QGroupBox("主板串口日志镜像")
@@ -1050,6 +1142,70 @@ class MainWindow(QMainWindow):
         layout.addWidget(console_group)
         layout.addStretch()
         self.tabs.addTab(self.balance_tab, "主板调试")
+
+    def _build_calibration_tab(self):
+        """Host-side wizard.  It intentionally consumes raw camera snapshots only."""
+        self.calibration_tab = QWidget()
+        layout = QVBoxLayout(self.calibration_tab)
+        intro = QLabel(
+            "固定相机支架后进行标定。先将图案全屏显示在手机/平板；地面标定时必须平放在赛道面。"
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        settings = QGroupBox("棋盘参数（与手机/平板上实际显示的格宽一致）")
+        grid = QGridLayout(settings)
+        grid.addWidget(QLabel("内角点列数:"), 0, 0)
+        self.calib_cols = QSpinBox(); self.calib_cols.setRange(3, 20); self.calib_cols.setValue(9)
+        grid.addWidget(self.calib_cols, 0, 1)
+        grid.addWidget(QLabel("内角点行数:"), 0, 2)
+        self.calib_rows = QSpinBox(); self.calib_rows.setRange(3, 20); self.calib_rows.setValue(6)
+        grid.addWidget(self.calib_rows, 0, 3)
+        grid.addWidget(QLabel("实际格宽 (mm):"), 0, 4)
+        self.calib_square_mm = QDoubleSpinBox(); self.calib_square_mm.setRange(1.0, 200.0)
+        self.calib_square_mm.setValue(20.0); self.calib_square_mm.setDecimals(2)
+        grid.addWidget(self.calib_square_mm, 0, 5)
+        self.btn_export_pattern = QPushButton("导出手机/平板棋盘 PNG")
+        self.btn_export_pattern.clicked.connect(self.export_calibration_pattern)
+        grid.addWidget(self.btn_export_pattern, 0, 6)
+        layout.addWidget(settings)
+
+        intrinsic = QGroupBox("步骤 1：相机内参")
+        igrid = QGridLayout(intrinsic)
+        self.btn_capture_intrinsic = QPushButton("采集当前原始画面")
+        self.btn_capture_intrinsic.clicked.connect(self.capture_intrinsic_sample)
+        igrid.addWidget(self.btn_capture_intrinsic, 0, 0)
+        self.btn_solve_intrinsic = QPushButton("计算内参（至少 20 张）")
+        self.btn_solve_intrinsic.clicked.connect(self.solve_intrinsic_calibration)
+        igrid.addWidget(self.btn_solve_intrinsic, 0, 1)
+        self.lbl_intrinsic_status = QLabel("尚未采集样本")
+        self.lbl_intrinsic_status.setWordWrap(True)
+        igrid.addWidget(self.lbl_intrinsic_status, 1, 0, 1, 2)
+        layout.addWidget(intrinsic)
+
+        ground = QGroupBox("步骤 2：地面单应性")
+        ggrid = QGridLayout(ground)
+        ggrid.addWidget(QLabel("首个内角点 X (m，右正):"), 0, 0)
+        self.ground_x = QDoubleSpinBox(); self.ground_x.setRange(-5.0, 5.0); self.ground_x.setDecimals(3)
+        ggrid.addWidget(self.ground_x, 0, 1)
+        ggrid.addWidget(QLabel("首个内角点 Y (m，前正):"), 0, 2)
+        self.ground_y = QDoubleSpinBox(); self.ground_y.setRange(-1.0, 10.0); self.ground_y.setDecimals(3)
+        ggrid.addWidget(self.ground_y, 0, 3)
+        ggrid.addWidget(QLabel("棋盘 +X 朝向 (deg):"), 0, 4)
+        self.ground_heading = QDoubleSpinBox(); self.ground_heading.setRange(-180.0, 180.0); self.ground_heading.setDecimals(1)
+        ggrid.addWidget(self.ground_heading, 0, 5)
+        self.btn_capture_ground = QPushButton("采集当前地面样本")
+        self.btn_capture_ground.clicked.connect(self.capture_ground_sample)
+        ggrid.addWidget(self.btn_capture_ground, 1, 0, 1, 3)
+        self.btn_solve_ground = QPushButton("验证并生成相机标定头文件")
+        self.btn_solve_ground.clicked.connect(self.solve_ground_calibration)
+        ggrid.addWidget(self.btn_solve_ground, 1, 3, 1, 3)
+        self.lbl_ground_status = QLabel("至少在近/中/远三个不同位置采样；同一相机安装位置内完成。")
+        self.lbl_ground_status.setWordWrap(True)
+        ggrid.addWidget(self.lbl_ground_status, 2, 0, 1, 6)
+        layout.addWidget(ground)
+        layout.addStretch()
+        self.tabs.addTab(self.calibration_tab, "相机标定")
 
     def _apply_styles(self):
         self.setStyleSheet("""
@@ -1094,26 +1250,39 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     def start_balance_debug(self):
         self.stop_balance_debug()
-        self._start_balance_console_file()
+        self._start_speed_recording()
         self.balance_worker = BalanceTelemetryWorker(
             self.balance_local_port.value(), self.balance_ip_edit.text().strip(),
             self.balance_command_port.value()
         )
         self.balance_worker.telemetry_ready.connect(self.on_balance_telemetry)
         self.balance_worker.ack_received.connect(self.on_balance_ack)
+        self.balance_worker.command_failed.connect(self.on_balance_command_failed)
         self.balance_worker.console_line_received.connect(self.on_balance_console_line)
         self.balance_worker.info_updated.connect(self.log)
         self.balance_worker.error_occurred.connect(self.on_error)
         self.balance_worker.start()
         self.balance_age_timer.start()
+        self.balance_last_telemetry_sequence = None
+        self.balance_last_board_timestamp_ms = None
+        self.balance_command_sequence = int(time.time_ns() & 0x7fffffff)
         self.btn_balance_connect.setEnabled(False)
         self.btn_balance_disconnect.setEnabled(True)
-        self.btn_apply_balance_tuning.setEnabled(True)
+        self.balance_tuning_loaded = False
+        self.btn_apply_balance_loop_tuning.setEnabled(False)
+        self.btn_apply_balance_tuning.setEnabled(False)
         self.btn_balance_stop.setEnabled(True)
+        self.btn_balance_reset.setEnabled(True)
         self.btn_balance_arm.setEnabled(False)
-        self.btn_balance_reset.setEnabled(False)
+        self.route_active = False
+        self.route_stage = 0
+        self.route_distance_m = 0.0
+        self.route_last_timestamp_ms = None
+        self.spin_balance_drive_speed.setEnabled(False)
         self.btn_balance_drive.setEnabled(False)
         self.btn_balance_drive_zero.setEnabled(False)
+        self.btn_route_start.setEnabled(False)
+        self.btn_route_cancel.setEnabled(False)
         self.balance_ip_edit.setEnabled(False)
         self.balance_local_port.setEnabled(False)
         self.balance_command_port.setEnabled(False)
@@ -1125,75 +1294,149 @@ class MainWindow(QMainWindow):
             self.balance_worker.stop()
             self.balance_worker.wait(1000)
             self.balance_worker = None
+        if hasattr(self, "balance_pending_tuning"):
+            self.balance_pending_tuning.clear()
+            self.balance_pending_sequences.clear()
+        self.balance_tuning_loaded = False
+        self.balance_last_telemetry_sequence = None
+        self.balance_last_board_timestamp_ms = None
+        self._stop_speed_recording()
         if hasattr(self, "balance_age_timer"):
             self.balance_age_timer.stop()
         if hasattr(self, "btn_balance_connect"):
             self.btn_balance_connect.setEnabled(True)
             self.btn_balance_disconnect.setEnabled(False)
+            self.btn_apply_balance_loop_tuning.setEnabled(False)
             self.btn_apply_balance_tuning.setEnabled(False)
             self.btn_balance_arm.setEnabled(False)
             self.btn_balance_stop.setEnabled(False)
             self.btn_balance_reset.setEnabled(False)
+            self.spin_balance_drive_speed.setEnabled(False)
             self.btn_balance_drive.setEnabled(False)
             self.btn_balance_drive_zero.setEnabled(False)
+            self.cancel_route(send_stop=False)
+            self.btn_route_start.setEnabled(False)
             self.balance_ip_edit.setEnabled(True)
             self.balance_local_port.setEnabled(True)
             self.balance_command_port.setEnabled(True)
             self.lbl_balance_link.setText("未连接")
             self.lbl_balance_link.setStyleSheet("color: #666;")
-        self._close_balance_console_file()
 
-    def _start_balance_console_file(self):
-        """Create one UTF-8 text file for every mainboard debug connection."""
-        self._close_balance_console_file()
+    def _start_speed_recording(self):
+        """为本次主板调试创建目标/实际速度 CSV 记录。"""
+        records_dir = Path(__file__).resolve().parent / "records"
         try:
-            log_directory = Path(__file__).resolve().parent / "log"
-            log_directory.mkdir(parents=True, exist_ok=True)
-            name = datetime.now().strftime("mainboard_serial_%Y%m%d_%H%M%S.txt")
-            self.balance_console_log_path = log_directory / name
-            self.balance_console_log_file = self.balance_console_log_path.open(
-                "a", encoding="utf-8", buffering=1
+            records_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            self.speed_record_path = records_dir / f"balance_speed_{timestamp}.csv"
+            self.speed_record_file = self.speed_record_path.open(
+                "w", encoding="utf-8-sig", newline=""
             )
-            self.balance_console_log_file.write(
-                f"# 主板串口日志镜像开始 {datetime.now().isoformat(timespec='seconds')}\n"
-                f"# 目标主板 {self.balance_ip_edit.text().strip()}:"
-                f"{self.balance_command_port.value()} 、本地接收端口 {self.balance_local_port.value()}\n"
-            )
+            self.speed_record_writer = csv.writer(self.speed_record_file)
+            self.speed_record_writer.writerow([
+                "timestamp", "board_timestamp_ms", "sequence",
+                "safety_state", "fault_code", "imu_valid",
+                "pitch_deg", "pitch_rate_dps", "accelerometer_pitch_deg",
+                "accel_x_g", "accel_y_g", "accel_z_g",
+                "gyro_x_dps", "gyro_y_dps", "gyro_z_dps", "requested_pitch_deg",
+                "balance_pitch_error_deg", "balance_p_term", "balance_i_term", "balance_d_term",
+                "balance_motor_raw", "left_motor_command", "right_motor_command",
+                "left_wheel_mps", "right_wheel_mps",
+                "balance_kp", "balance_ki", "balance_kd", "balance_trim",
+                "speed_kp", "speed_ki", "speed_invert", "target_speed",
+            ])
+            self.speed_record_file.flush()
+            self.log(f"速度记录已开始：{self.speed_record_path}")
         except OSError as error:
-            self.balance_console_log_file = None
-            self.balance_console_log_path = None
-            self.log(f"[ERROR] 主板串口日志文件无法创建：{error}")
+            self.speed_record_file = None
+            self.speed_record_writer = None
+            self.speed_record_path = None
+            self.log(f"[ERROR] 无法创建速度记录文件：{error}")
 
-    def _close_balance_console_file(self):
-        if self.balance_console_log_file is None:
+    def _stop_speed_recording(self):
+        if self.speed_record_file is None:
+            return
+        record_path = self.speed_record_path
+        try:
+            self.speed_record_file.close()
+            self.log(f"速度记录已保存：{record_path}")
+        except OSError as error:
+            self.log(f"[ERROR] 关闭速度记录文件失败：{error}")
+        finally:
+            self.speed_record_file = None
+            self.speed_record_writer = None
+            self.speed_record_path = None
+
+    def _record_speed_telemetry(self, telemetry: dict):
+        if self.speed_record_writer is None or self.speed_record_file is None:
             return
         try:
-            self.balance_console_log_file.write(
-                f"# 主板串口日志镜像结束 {datetime.now().isoformat(timespec='seconds')}\n"
-            )
-            self.balance_console_log_file.close()
-        except OSError:
-            pass
-        finally:
-            self.balance_console_log_file = None
-            self.balance_console_log_path = None
+            def optional_float(key):
+                value = telemetry.get(key)
+                return "" if value is None else f"{value:.6f}"
+
+            self.speed_record_writer.writerow([
+                datetime.now().isoformat(timespec="milliseconds"),
+                telemetry["timestamp_ms"], telemetry["sequence"],
+                telemetry["state"], telemetry["fault"], telemetry["imu_valid"],
+                f"{telemetry['pitch']:.6f}", f"{telemetry['pitch_rate']:.6f}",
+                f"{telemetry['accel_pitch']:.6f}",
+                f"{telemetry['accel_x']:.6f}", f"{telemetry['accel_y']:.6f}", f"{telemetry['accel_z']:.6f}",
+                f"{telemetry['gyro_x']:.6f}", f"{telemetry['gyro_y']:.6f}", f"{telemetry['gyro_z']:.6f}",
+                optional_float("requested_pitch"), optional_float("balance_pitch_error"),
+                optional_float("balance_p_term"), optional_float("balance_i_term"),
+                optional_float("balance_d_term"), optional_float("balance_motor_raw"),
+                f"{telemetry['motor_left']:.6f}", f"{telemetry['motor_right']:.6f}",
+                optional_float("wheel_left"), optional_float("wheel_right"),
+                f"{telemetry['balance_kp']:.6f}", f"{telemetry['balance_ki']:.6f}",
+                f"{telemetry['balance_kd']:.6f}", f"{telemetry['balance_trim']:.6f}",
+                f"{telemetry['speed_kp']:.6f}", f"{telemetry['speed_ki']:.6f}",
+                "" if telemetry.get("speed_invert") is None else telemetry["speed_invert"],
+                f"{telemetry['target_speed']:.6f}",
+            ])
+            # 每包落盘，异常关闭时也最多损失当前一行记录。
+            self.speed_record_file.flush()
+        except (OSError, KeyError) as error:
+            self.log(f"[ERROR] 写入速度记录失败：{error}")
+            self._stop_speed_recording()
 
     def apply_balance_tuning(self):
-        if self.balance_worker is None:
-            self.log("请先连接主板 Wi-Fi 调试端口")
-            return
         command_fields = [
             ("balance", "kp", "balance_kp"), ("balance", "ki", "balance_ki"),
             ("balance", "kd", "balance_kd"), ("balance", "trim", "balance_trim"),
             ("speed", "kp", "speed_kp"), ("speed", "ki", "speed_ki"),
             ("balance", "max_motor", "max_motor"), ("speed", "max_pitch", "max_pitch"),
         ]
+        self._send_tuning_commands(
+            command_fields, "已发送全部 PID / PI、平衡点 Trim 与输出限幅参数，等待主板 ACK 与遥测回读"
+        )
+
+    def apply_balance_loop_tuning(self):
+        command_fields = [
+            ("balance", "kp", "balance_kp"), ("balance", "ki", "balance_ki"),
+            ("balance", "kd", "balance_kd"), ("balance", "trim", "balance_trim"),
+            ("balance", "max_motor", "max_motor"),
+        ]
+        self._send_tuning_commands(
+            command_fields, "已发送平衡环参数：Kp、Ki、Kd、Trim、最大电机输出；速度环参数未改动"
+        )
+
+    def _send_tuning_commands(self, command_fields, success_message: str):
+        if self.balance_worker is None or not self.balance_tuning_loaded:
+            self.log("请先连接主板并等待首次参数遥测完成")
+            return
+        self.btn_apply_balance_loop_tuning.setEnabled(False)
+        self.btn_apply_balance_tuning.setEnabled(False)
         for domain, parameter, key in command_fields:
             self.balance_command_sequence += 1
             value = self.balance_tuning_spins[key].value()
+            self.balance_pending_tuning[key] = value
+            self.balance_pending_sequences[self.balance_command_sequence] = {
+                "key": key, "domain": domain, "parameter": parameter, "value": value,
+            }
             command = f"P,{self.balance_command_sequence},{domain},{parameter},{value:.7f}\n"
             self.balance_worker.queue_command(command.encode("ascii"))
-        self.log("已发送 PID / PI、平衡点 Trim 与输出限幅参数，等待主板 ACK 与遥测回读")
+        self.log(success_message)
 
     def request_balance_arm(self):
         if self.balance_worker is None:
@@ -1212,55 +1455,132 @@ class MainWindow(QMainWindow):
     def request_balance_stop(self):
         if self.balance_worker is None:
             return
+        self.cancel_route(send_stop=False)
         self._send_balance_control("STOP")
 
-    def request_balance_reset(self):
+    def request_board_reset(self):
         if self.balance_worker is None:
             return
         answer = QMessageBox.question(
-            self, "确认故障复位",
-            "确认小车已扶正、车轮附近无人且 IMU 数据正常？\n"
-            "复位只会恢复到 STANDBY，不会直接启动电机。",
+            self, "确认重启主板",
+            "这相当于按下主板 RESET：平衡、Wi-Fi 与全部控制状态会立即重启。\n确认继续？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if answer == QMessageBox.Yes:
             self._send_balance_control("RESET")
 
-    def _send_balance_control(self, action: str):
-        self.balance_command_sequence += 1
-        command = f"C,{self.balance_command_sequence},{action}\n"
-        self.balance_worker.queue_command(command.encode("ascii"))
-        self.log(f"已发送主板控制命令：{action}")
+    def start_route(self):
+        if self.balance_worker is None:
+            return
+        if QMessageBox.question(self, "确认自动路线", "确认道路畅通、有人在旁可随时按停止平衡？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.route_active = True
+        self.route_stage = 0
+        self.route_distance_m = 0.0
+        self.route_last_timestamp_ms = None
+        self.btn_route_start.setEnabled(False)
+        self.btn_route_cancel.setEnabled(True)
+        self._enter_route_stage()
 
-    def request_balance_drive(self):
+    def cancel_route(self, send_stop=True):
+        was_active = getattr(self, "route_active", False)
+        self.route_active = False
+        self.route_last_timestamp_ms = None
+        if was_active and send_stop and self.balance_worker is not None:
+            self._send_balance_control("TURN", 0.0)
+            self._send_balance_control("DRIVE", 0.0)
+        if hasattr(self, "lbl_route_status"):
+            self.lbl_route_status.setText("路线已取消" if was_active else "路线未运行")
+        if hasattr(self, "btn_route_cancel"):
+            self.btn_route_cancel.setEnabled(False)
+
+    def _enter_route_stage(self):
+        # 轮距 0.20 m、目标直径 0.50 m；弧长按 pi*0.25 m 用编码器闭环计量。
+        stages = [("前进 2.000 m", 2.000, 0.0), ("半圆 0.785 m", 3.141592653589793 * 0.25, None),
+                  ("前进 2.000 m", 2.000, 0.0), ("半圆 0.785 m", 3.141592653589793 * 0.25, None)]
+        if self.route_stage >= len(stages):
+            self.route_active = False
+            self._send_balance_control("TURN", 0.0)
+            self._send_balance_control("DRIVE", 0.0)
+            self.lbl_route_status.setText("路线完成：已回到原地平衡")
+            self.btn_route_cancel.setEnabled(False)
+            self.btn_route_start.setEnabled(self.balance_worker is not None)
+            return
+        title, target, turn = stages[self.route_stage]
+        if turn is None:
+            turn = self.spin_route_turn.value() * (1.0 if self.cmb_route_direction.currentIndex() == 0 else -1.0)
+        self.route_distance_m = 0.0
+        self.route_last_timestamp_ms = None
+        self._send_balance_control("TURN", turn)
+        self._send_balance_control("DRIVE", 0.100)
+        self.lbl_route_status.setText(f"路线 {self.route_stage + 1}/4：{title}，已行进 0.000 / {target:.3f} m")
+
+    def _update_route(self, telemetry, state):
+        if not self.route_active:
+            return
+        if state != "BALANCING" or not telemetry["imu_valid"]:
+            self.cancel_route(send_stop=False)
+            self.lbl_route_status.setText("路线已中止：平衡状态或 IMU 异常")
+            return
+        timestamp = telemetry["timestamp_ms"]
+        if self.route_last_timestamp_ms is not None:
+            delta_s = (timestamp - self.route_last_timestamp_ms) / 1000.0
+            if 0.0 < delta_s <= 0.2 and telemetry["wheel_left"] is not None:
+                self.route_distance_m += max(0.0, (telemetry["wheel_left"] + telemetry["wheel_right"]) * 0.5) * delta_s
+        self.route_last_timestamp_ms = timestamp
+        targets = [2.000, 3.141592653589793 * 0.25, 2.000, 3.141592653589793 * 0.25]
+        target = targets[self.route_stage]
+        self.lbl_route_status.setText(f"路线 {self.route_stage + 1}/4：已行进 {self.route_distance_m:.3f} / {target:.3f} m")
+        if self.route_distance_m >= target:
+            self.route_stage += 1
+            self._enter_route_stage()
+
+    def request_balance_drive_speed(self):
         if self.balance_worker is None:
             self.log("请先连接主板 Wi-Fi 调试端口")
             return
-        speed_mps = self.balance_drive_speed.value()
-        if speed_mps > 0.0:
-            answer = QMessageBox.question(
-                self, "确认前进速度",
-                f"将目标速度设为 {speed_mps:.3f} m/s？\n"
-                "仅在小车已处于平衡状态、前方路径安全时继续。",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-            )
-            if answer != QMessageBox.Yes:
-                return
-        self._send_balance_drive(speed_mps)
+        self._send_balance_control("DRIVE", self.spin_balance_drive_speed.value())
 
     def request_balance_drive_zero(self):
         if self.balance_worker is None:
             return
-        self._send_balance_drive(0.0)
+        self.spin_balance_drive_speed.setValue(0.0)
+        self._send_balance_control("DRIVE", 0.0)
 
-    def _send_balance_drive(self, speed_mps: float):
+    def _send_balance_control(self, action: str, value: float = None):
         self.balance_command_sequence += 1
-        command = f"C,{self.balance_command_sequence},DRIVE,{speed_mps:.3f}\n"
+        command = f"C,{self.balance_command_sequence},{action}"
+        if value is not None:
+            command += f",{value:.3f}"
+        command += "\n"
         self.balance_worker.queue_command(command.encode("ascii"))
-        self.log(f"已发送前进速度给定：{speed_mps:.3f} m/s")
+        suffix = "" if value is None else f" {value:.3f} m/s"
+        self.log(f"已发送主板控制命令：{action}{suffix}")
 
     def on_balance_telemetry(self, telemetry: dict):
+        sequence = telemetry["sequence"]
+        board_timestamp_ms = telemetry["timestamp_ms"]
+        previous_sequence = self.balance_last_telemetry_sequence
+        previous_timestamp_ms = self.balance_last_board_timestamp_ms
+        if previous_sequence is not None and sequence <= previous_sequence:
+            # UDP can deliver a queued, older telemetry frame after a newer
+            # one. Never let that stale frame overwrite confirmed tuning.
+            # A real MCU restart is identified by its millisecond clock
+            # returning near zero after the board had already been running.
+            board_restarted = (
+                previous_timestamp_ms is not None and previous_timestamp_ms > 5000
+                and board_timestamp_ms < 2000
+            )
+            if not board_restarted:
+                return
+            self.log("检测到主板重启，已重新开始接收遥测序号")
+            self.balance_pending_tuning.clear()
+            self.balance_pending_sequences.clear()
+
+        self.balance_last_telemetry_sequence = sequence
+        self.balance_last_board_timestamp_ms = board_timestamp_ms
         self.balance_last_received_monotonic = time.monotonic()
+        self._record_speed_telemetry(telemetry)
         if "rx_hz" in telemetry:
             self.balance_rx_hz = telemetry["rx_hz"]
         state_names = ["BOOT", "SELF_TESTING", "STANDBY", "MANUAL_TEST", "BALANCING", "FAULT"]
@@ -1281,69 +1601,95 @@ class MainWindow(QMainWindow):
             f"{telemetry['gyro_x']:.2f}, {telemetry['gyro_y']:.2f}, {telemetry['gyro_z']:.2f}"
         )
         value["speed"].setText(f"{telemetry['target_speed']:.3f} / {telemetry['filtered_speed']:.3f}")
+        left_wheel = telemetry.get("wheel_left")
+        right_wheel = telemetry.get("wheel_right")
         value["wheel_speed"].setText(
-            f"{telemetry['wheel_left_mps']:.3f}, {telemetry['wheel_right_mps']:.3f}"
-        )
-        value["wheel_rpm"].setText(
-            f"{telemetry['wheel_left_rpm']:.1f}, {telemetry['wheel_right_rpm']:.1f}"
+            "-" if left_wheel is None else f"{left_wheel:.3f}, {right_wheel:.3f}"
         )
         value["speed_error"].setText(f"{telemetry['speed_error']:.3f}")
         value["pitch_offset"].setText(f"{telemetry['pitch_offset']:.3f}")
         value["turn"].setText(f"{telemetry['turn']:.3f}")
         value["motor"].setText(f"{telemetry['motor_left']:.3f}, {telemetry['motor_right']:.3f}")
-        for key in self.balance_tuning_spins:
-            if not self.balance_tuning_spins[key].hasFocus():
+        if not self.balance_tuning_loaded:
+            # Only the first complete telemetry frame initializes the edit
+            # controls. Periodic telemetry is display data, not an authority
+            # to overwrite an operator's pending/manual tuning values.
+            for key in self.balance_tuning_spins:
                 self.balance_tuning_spins[key].setValue(telemetry[key])
+            self.balance_tuning_loaded = True
+            self.btn_apply_balance_loop_tuning.setEnabled(True)
+            self.btn_apply_balance_tuning.setEnabled(True)
+            self.log("已从主板读取当前 PID / PI 参数；现在可安全下发修改")
+
         self.lbl_balance_link.setText("已收到主板遥测")
         self.lbl_balance_link.setStyleSheet("color: #16803c;")
-        # The PC may always submit an ARM request after telemetry is online.
-        # SafetyManager remains the sole authority that accepts it: this makes
-        # a rejected start diagnosable instead of leaving the button grey.
-        can_request_arm = self.balance_worker is not None
-        self.btn_balance_arm.setEnabled(can_request_arm)
-        if state == "STANDBY" and bool(telemetry["imu_valid"]):
-            self.btn_balance_arm.setToolTip("主板处于可启动状态；点击后仍由主板执行最终安全校验。")
-        else:
-            self.btn_balance_arm.setToolTip(
-                f"当前为 {state} / IMU {'有效' if telemetry['imu_valid'] else '无效'}；"
-                "可发送请求，但主板会按原有安全逻辑拒绝不满足条件的启动。"
-            )
+        self.btn_balance_arm.setEnabled(
+            self.balance_worker is not None and state == "STANDBY" and bool(telemetry["imu_valid"])
+        )
         self.btn_balance_stop.setEnabled(self.balance_worker is not None)
-        self.btn_balance_reset.setEnabled(self.balance_worker is not None and state == "FAULT")
-        can_drive = self.balance_worker is not None and state == "BALANCING"
-        self.btn_balance_drive.setEnabled(can_drive)
-        self.btn_balance_drive_zero.setEnabled(can_drive)
-        if can_drive:
-            self.btn_balance_drive.setToolTip("主板会将目标速度平滑调整到设定值。")
-        else:
-            self.btn_balance_drive.setToolTip("请先让主板进入 BALANCING 状态。")
-        self._update_balance_packet_age(telemetry["sequence"])
+        drive_enabled = self.balance_worker is not None and state == "BALANCING"
+        self.spin_balance_drive_speed.setEnabled(drive_enabled)
+        self.btn_balance_drive.setEnabled(drive_enabled)
+        self.btn_balance_drive_zero.setEnabled(drive_enabled)
+        self.btn_route_start.setEnabled(drive_enabled and not self.route_active)
+        self._update_route(telemetry, state)
+        self._update_balance_packet_age(sequence)
 
     def on_balance_ack(self, ack: str):
         self.log(f"主板参数响应：{ack}")
-        if ack.endswith(",ERR,ARM_REJECTED"):
-            self.lbl_balance_link.setText("启动被主板拒绝：请查看安全状态、故障和 IMU 标志")
-            self.lbl_balance_link.setStyleSheet("color: #c62828;")
-        elif ack.endswith(",ERR,NOT_BALANCING"):
-            self.lbl_balance_link.setText("速度命令被拒绝：主板尚未处于 BALANCING 状态")
-            self.lbl_balance_link.setStyleSheet("color: #c62828;")
-        elif ack.endswith(",ERR,SPEED_RANGE"):
-            self.lbl_balance_link.setText("速度命令被拒绝：允许范围为 0.000–0.250 m/s")
-            self.lbl_balance_link.setStyleSheet("color: #c62828;")
-        elif ack.endswith(",ERR,RESET_REJECTED"):
-            self.lbl_balance_link.setText("故障复位被拒绝：请扶正小车并确认 IMU 有效后重试")
-            self.lbl_balance_link.setStyleSheet("color: #c62828;")
+        fields = ack.split(",", 3)
+        if len(fields) < 4:
+            return
+        try:
+            sequence = int(fields[1])
+        except ValueError:
+            return
+        pending = self.balance_pending_sequences.pop(sequence, None)
+        if pending is None:
+            return
+        key = pending["key"]
+        if fields[2] != "OK":
+            self.balance_pending_tuning.pop(key, None)
+            self.log(f"[ERROR] 参数 {key} 被主板拒绝：{fields[3]}")
+            self._finish_tuning_transaction()
+            return
+
+        result = fields[3].split(",")
+        if (len(result) != 4 or result[0] != "APPLIED" or
+                result[1] != pending["domain"] or result[2] != pending["parameter"]):
+            self.balance_pending_tuning.pop(key, None)
+            self.log(f"[ERROR] 参数 {key} 的 ACK 格式无效：{fields[3]}")
+            self._finish_tuning_transaction()
+            return
+        try:
+            actual_value = float(result[3])
+        except ValueError:
+            self.balance_pending_tuning.pop(key, None)
+            self.log(f"[ERROR] 参数 {key} 的 ACK 数值无效：{fields[3]}")
+            self._finish_tuning_transaction()
+            return
+
+        self.balance_pending_tuning.pop(key, None)
+        self.balance_tuning_spins[key].setValue(actual_value)
+        self.log(f"参数已由主板 ACK 确认：{key}={actual_value:.5f}")
+        self._finish_tuning_transaction()
+
+    def on_balance_command_failed(self, sequence: int, reason: str):
+        pending = self.balance_pending_sequences.pop(sequence, None)
+        if pending is not None:
+            self.balance_pending_tuning.pop(pending["key"], None)
+            self.log(f"[ERROR] 参数 {pending['key']} 下发超时，输入值已保留：{reason}")
+            self._finish_tuning_transaction()
+
+    def _finish_tuning_transaction(self):
+        if self.balance_worker is None or self.balance_pending_sequences:
+            return
+        self.btn_apply_balance_loop_tuning.setEnabled(self.balance_tuning_loaded)
+        self.btn_apply_balance_tuning.setEnabled(self.balance_tuning_loaded)
 
     def on_balance_console_line(self, line: str):
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        formatted_line = f"[{timestamp}] {line}"
-        self.balance_console_log.append(formatted_line)
-        if self.balance_console_log_file is not None:
-            try:
-                self.balance_console_log_file.write(formatted_line + "\n")
-            except OSError as error:
-                self.log(f"[ERROR] 主板串口日志写入失败：{error}")
-                self._close_balance_console_file()
+        self.balance_console_log.append(f"[{timestamp}] {line}")
 
     def _update_balance_packet_age(self, sequence=None):
         if self.balance_last_received_monotonic is None:
@@ -1515,6 +1861,96 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     # 图像与处理
     # -----------------------------------------------------------------------
+    def _raw_calibration_frame(self):
+        if self.last_frame is None:
+            QMessageBox.warning(self, "标定", "请先启动相机图传并获得一帧画面。")
+            return None
+        if self.cmb_vision_mode.currentIndex() != 0:
+            self.cmb_vision_mode.setCurrentIndex(0)
+            self.apply_vision_params()
+            QMessageBox.information(self, "标定", "已向相机请求 M=0 原始图。请等待画面刷新后再次点击采集。")
+            return None
+        return self.last_frame.copy()
+
+    def export_calibration_pattern(self):
+        image = render_checkerboard(self.calib_cols.value(), self.calib_rows.value())
+        default = str(Path(__file__).resolve().parent / "calibration" / "checkerboard.png")
+        path, _ = QFileDialog.getSaveFileName(self, "导出棋盘图案", default, "PNG 图片 (*.png)")
+        if not path:
+            return
+        if cv2.imwrite(path, image):
+            self.log("已导出棋盘图。请在手机/平板全屏显示，并用直尺测量一个格子的实际边长后填入本页。")
+        else:
+            QMessageBox.critical(self, "标定", "棋盘图保存失败。")
+
+    def capture_intrinsic_sample(self):
+        image = self._raw_calibration_frame()
+        if image is None:
+            return
+        corners = find_corners(image, self.calib_cols.value(), self.calib_rows.value())
+        if corners is None:
+            self.lbl_intrinsic_status.setText("未识别到完整棋盘：请保证图案清晰、完整并避免反光。")
+            return
+        self.intrinsic_samples.append(image)
+        self.lbl_intrinsic_status.setText(
+            f"已接受 {len(self.intrinsic_samples)} 张；请覆盖画面中心、四角和不同倾角，至少 20 张。")
+
+    def solve_intrinsic_calibration(self):
+        try:
+            result = solve_intrinsics(self.intrinsic_samples, self.calib_cols.value(),
+                                      self.calib_rows.value(), self.calib_square_mm.value())
+        except ValueError as exc:
+            QMessageBox.warning(self, "内参标定", str(exc))
+            return
+        self.intrinsic_result = result
+        message = (f"内参完成：重投影误差 {result.reprojection_error_px:.3f} px，"
+                   f"分辨率 {result.image_size[0]}x{result.image_size[1]}。")
+        if result.reprojection_error_px > 1.0:
+            message += " 超过 1 px，不会允许生成固件标定头文件；请补充更分散的样本。"
+        self.lbl_intrinsic_status.setText(message)
+        self.log(message)
+
+    def capture_ground_sample(self):
+        if self.intrinsic_result is None or self.intrinsic_result.reprojection_error_px > 1.0:
+            QMessageBox.warning(self, "地面标定", "请先完成且通过 1 px 重投影误差的内参标定。")
+            return
+        image = self._raw_calibration_frame()
+        if image is None:
+            return
+        corners = find_corners(image, self.calib_cols.value(), self.calib_rows.value())
+        if corners is None:
+            self.lbl_ground_status.setText("未识别到完整棋盘，未保存地面样本。")
+            return
+        self.ground_samples.append({
+            "corners": corners, "inner_cols": self.calib_cols.value(),
+            "inner_rows": self.calib_rows.value(), "square_mm": self.calib_square_mm.value(),
+            "origin_x_m": self.ground_x.value(), "origin_y_m": self.ground_y.value(),
+            "heading_deg": self.ground_heading.value(),
+        })
+        self.lbl_ground_status.setText(
+            f"已接受 {len(self.ground_samples)} 个地面位置。至少采集近/中/远三个不同位置，并覆盖左右侧。")
+
+    def solve_ground_calibration(self):
+        if self.intrinsic_result is None:
+            QMessageBox.warning(self, "地面标定", "请先完成内参标定。")
+            return
+        try:
+            homography, mean_error, max_error = solve_homography(self.ground_samples, self.intrinsic_result)
+        except ValueError as exc:
+            QMessageBox.warning(self, "地面标定", str(exc))
+            return
+        self.lbl_ground_status.setText(
+            f"地面验证：平均误差 {mean_error * 1000:.1f} mm，最大误差 {max_error * 1000:.1f} mm。")
+        if mean_error > 0.03 or max_error > 0.08:
+            QMessageBox.warning(self, "地面标定", "地面误差过大，未生成固件配置。请检查手机是否平放、坐标/朝向输入和支架是否移动。")
+            return
+        root = Path(__file__).resolve().parents[1]
+        payload = save_result(root / "tools" / "calibration" / "output" / "camera_calibration.json",
+                              self.intrinsic_result, homography, mean_error, max_error)
+        write_cpp_header(root / "include" / "config" / "vision_calibration.h", payload)
+        self.log("标定已验证并写入 tools/calibration/output/camera_calibration.json 与 include/config/vision_calibration.h；请重新编译烧录相机。")
+        QMessageBox.information(self, "地面标定", "标定文件已生成。重新编译相机固件后才会输出有效轮速差。")
+
     def on_udp_latest_frame(self):
         """从 UDP 工作线程取最新帧；旧帧已被覆盖，不会累积显示延迟。"""
         if not isinstance(self.worker, UdpStreamWorker):

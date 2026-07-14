@@ -4,11 +4,13 @@
 .vscode/launch.json
 .vscode/ipch
 doc/ESP32S3-Cam视觉模块
+doc/*.docx
 .pio/
 .vscode/
 venv_host/
 tools/__pycache__/
 tools/log/*.txt
+tools/records/*.csv
 **/__pycache__/
 *.py[cod]
 snapshot_*.jpg

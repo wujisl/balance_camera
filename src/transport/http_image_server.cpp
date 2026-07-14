@@ -26,10 +26,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <string.h>
-#include "http_image_server.h"
-#include "camera_pins.h"
-#include "vision_algorithm.h"
-#include "vision_i2c.h"
+#include "transport/http_image_server.h"
+#include "config/camera_pins.h"
+#include "vision/vision_algorithm.h"
+#include "vision/vision_i2c.h"
 
 // -------------------------------------------------------------------------
 // Wi-Fi AP 配置
@@ -556,7 +556,7 @@ static void capture_task(void *param)
         if (g_proc_rgb565_buf != nullptr)
         {
             vision_process(fb, g_proc_rgb565_buf, &vparams, &vision_result);
-            vision_i2c_publish(&vision_result, fb->width);
+            vision_i2c_publish(&vision_result, &vparams, fb->width, fb->height);
         }
 
         // 视觉算法保持逐帧运行；JPEG 编码和 Wi-Fi 图传仅用于调试，允许降频或关闭。

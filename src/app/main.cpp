@@ -10,9 +10,9 @@
 
 #include <Arduino.h>
 #include <esp_camera.h>
-#include "camera_pins.h"
-#include "http_image_server.h"
-#include "vision_i2c.h"
+#include "config/camera_pins.h"
+#include "transport/http_image_server.h"
+#include "vision/vision_i2c.h"
 
 // 简化日志宏
 #define LOG_I(fmt, ...) Serial.printf("[I] " fmt "\r\n", ##__VA_ARGS__)
