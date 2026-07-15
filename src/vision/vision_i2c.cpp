@@ -98,7 +98,7 @@ void vision_i2c_publish(const VisionResult *result, const VisionParams *params,
     if ((uint32_t)(millis() - received_ms) > 100U) chassis.wheel_speed_valid = false;
 
     VisionTrackingGeometry geometry;
-    vision_geometry_compute(result, params->lookahead_y, image_width, image_height,
+    vision_geometry_compute(result, params, params->lookahead_y, image_width, image_height,
                             &chassis, &geometry);
 
     VisionTrackingPacket packet = {};
@@ -110,6 +110,7 @@ void vision_i2c_publish(const VisionResult *result, const VisionParams *params,
     if (result->is_held) packet.flags |= VISION_TRACKING_FLAG_HELD;
     if (geometry.calibrated) packet.flags |= VISION_TRACKING_FLAG_CALIBRATED;
     if (geometry.quality_ok) packet.flags |= VISION_TRACKING_FLAG_QUALITY_OK;
+    if (result->found) packet.flags |= VISION_TRACKING_FLAG_FOUND;
     packet.lateral_error_mm = geometry.lateral_error_mm;
     packet.heading_error_cdeg = geometry.heading_error_cdeg;
     packet.curvature_milliper_m = geometry.curvature_milliper_m;
@@ -119,6 +120,7 @@ void vision_i2c_publish(const VisionResult *result, const VisionParams *params,
     packet.missed_frames = result->missed_frames;
     packet.lookahead_mm = geometry.lookahead_mm;
     packet.threshold_used = result->threshold_used;
+    packet.target_x = result->target_x;
     packet.crc8 = vision_i2c_crc8((const uint8_t *)&packet, sizeof(packet) - 1);
     portENTER_CRITICAL(&g_packet_mux);
     g_tracking_packet = packet;
@@ -127,9 +129,13 @@ void vision_i2c_publish(const VisionResult *result, const VisionParams *params,
     const uint32_t now = millis();
     if (now - g_last_log_ms >= 1000U) {
         g_last_log_ms = now;
-        Serial.printf("[I2C] vseq=%u cseq=%u vL=%d vR=%d x=%d y=%u k=%d dv=%d q=%u flags=0x%02X\n",
-                      packet.vision_sequence, packet.chassis_sequence, chassis.left_speed_mmps,
-                      chassis.right_speed_mmps, packet.lateral_error_mm, packet.lookahead_mm,
+        Serial.printf("[I2C] vseq=%u cseq=%u found=%u held=%u rows=%u target=%d track_en=%u wheel_ok=%u "
+                      "vL=%d vR=%d x=%d y=%u k=%d dv=%d q=%u flags=0x%02X\n",
+                      packet.vision_sequence, packet.chassis_sequence,
+                      result->found ? 1U : 0U, result->is_held ? 1U : 0U, result->valid_rows,
+                      result->target_x, chassis.tracking_enabled ? 1U : 0U,
+                      chassis.wheel_speed_valid ? 1U : 0U, chassis.left_speed_mmps, chassis.right_speed_mmps,
+                      packet.lateral_error_mm, packet.lookahead_mm,
                       packet.curvature_milliper_m, packet.delta_speed_target_mmps,
                       packet.quality, packet.flags);
     }

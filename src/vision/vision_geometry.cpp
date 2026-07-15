@@ -1,7 +1,7 @@
 /**
  * @file vision_geometry.cpp
- * @brief Converts a detected image lookahead point into a safe wheel-speed
- *        difference setpoint.  It intentionally contains no motor control.
+ * @brief Converts local image line error into a safe wheel-speed difference.
+ *        It intentionally contains no motor control or terrain estimation.
  */
 
 #include <math.h>
@@ -54,56 +54,54 @@ static bool undistort_pixel(float u, float v, float *undistorted_u, float *undis
     return true;
 }
 
-static bool pixel_to_ground(float u, float v, float *ground_x, float *ground_y)
-{
-    float uu, vv;
-    if (!undistort_pixel(u, v, &uu, &vv)) return false;
-    const float *h = kVisionCalibration.ground_homography;
-    const float w = h[6] * uu + h[7] * vv + h[8];
-    if (fabsf(w) < 0.00001F) return false;
-    *ground_x = (h[0] * uu + h[1] * vv + h[2]) / w;
-    *ground_y = (h[3] * uu + h[4] * vv + h[5]) / w;
-    return isfinite(*ground_x) && isfinite(*ground_y);
-}
 } // namespace
 
-bool vision_geometry_compute(const VisionResult *result, uint16_t lookahead_y,
+bool vision_geometry_compute(const VisionResult *result, const VisionParams *params,
+                             uint16_t lookahead_y,
                              uint16_t image_width, uint16_t image_height,
                              const VisionChassisState *chassis,
                              VisionTrackingGeometry *geometry)
 {
     if (geometry == nullptr) return false;
     *geometry = {};
-    geometry->calibrated = kVisionCalibration.valid &&
+    geometry->calibrated = kVisionCalibration.intrinsics_valid &&
+                            kVisionCalibration.alignment_valid &&
                             kVisionCalibration.image_width == image_width &&
                             kVisionCalibration.image_height == image_height;
-    if (result == nullptr || chassis == nullptr || !geometry->calibrated ||
+    if (result == nullptr || params == nullptr || chassis == nullptr || !geometry->calibrated ||
         !result->found || result->is_held || result->target_x < 0 ||
-        !chassis->tracking_enabled || !chassis->wheel_speed_valid ||
-        lookahead_y >= image_height || result->valid_rows < 8) {
+        !chassis->wheel_speed_valid ||
+        lookahead_y >= image_height || lookahead_y != kVisionCalibration.lookahead_y ||
+        result->valid_rows < 8) {
         return true;
     }
 
-    float x = 0.0F, y = 0.0F;
-    if (!pixel_to_ground((float)result->target_x, (float)lookahead_y, &x, &y) || y <= 0.02F) {
+    float target_u = 0.0F, ignored_v = 0.0F;
+    float zero_u = 0.0F, zero_v = 0.0F;
+    if (!undistort_pixel((float)result->target_x, (float)lookahead_y, &target_u, &ignored_v) ||
+        !undistort_pixel(kVisionCalibration.x_zero, (float)lookahead_y, &zero_u, &zero_v)) {
         return true;
     }
-
-    const float denom = x * x + y * y;
-    if (denom < 0.0004F) return true;
-    // Ground +X points right, while positive curvature / positive delta-v is a
-    // left turn (right wheel faster), hence the required minus sign.
-    const float curvature = -2.0F * x / denom;
+    const float lateral_normalized = (target_u - zero_u) / (0.5F * (float)image_width);
+    const float heading_rad = (result->angle_deg - kVisionCalibration.theta_zero_deg) *
+                              (3.14159265358979323846F / 180.0F);
+    // Positive image X means line right. Positive delta-v means turn left,
+    // hence the explicit minus sign.  This local image law does not assume a
+    // flat ground plane and remains valid as perspective changes on a slope.
+    const float lateral_gain = (float)params->tracking_lateral_gain_x100 / 100.0F;
+    const float heading_gain = (float)params->tracking_heading_gain_x100 / 100.0F;
+    const float max_delta_mps = (float)params->tracking_max_delta_mmps / 1000.0F;
+    const float steering = lateral_gain * lateral_normalized + heading_gain * heading_rad;
     const float forward_speed = 0.5F * ((float)chassis->left_speed_mmps +
                                          (float)chassis->right_speed_mmps) / 1000.0F;
-    const float delta_mps = clampf(forward_speed * kVisionCalibration.wheel_track_m * curvature,
-                                   -kVisionCalibration.max_delta_speed_mps,
-                                   kVisionCalibration.max_delta_speed_mps);
-    geometry->lateral_error_mm = clamp_i16(x * 1000.0F);
-    geometry->heading_error_cdeg = clamp_i16(result->angle_deg * 100.0F);
-    geometry->curvature_milliper_m = clamp_i16(curvature * 1000.0F);
+    const float delta_mps = clampf(-forward_speed * steering, -max_delta_mps, max_delta_mps);
+    // Legacy packet fields are retained for I2C compatibility.  Their debug
+    // units are normalized-x*1000 and steering*1000 respectively, not metres.
+    geometry->lateral_error_mm = clamp_i16(lateral_normalized * 1000.0F);
+    geometry->heading_error_cdeg = clamp_i16(heading_rad * 100.0F);
+    geometry->curvature_milliper_m = clamp_i16(steering * 1000.0F);
     geometry->delta_speed_target_mmps = clamp_i16(delta_mps * 1000.0F);
-    geometry->lookahead_mm = (uint16_t)clampf(sqrtf(denom) * 1000.0F, 0.0F, 65535.0F);
+    geometry->lookahead_mm = 0;  // No false physical-distance claim on non-flat terrain.
     geometry->quality = (uint8_t)clampf((float)result->valid_rows * 2.0F, 0.0F, 100.0F);
     geometry->quality_ok = geometry->quality >= 20;
     geometry->track_valid = geometry->quality_ok;

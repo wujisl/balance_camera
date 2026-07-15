@@ -86,6 +86,9 @@ VisionParams vision_get_default_params(void)
     p.smooth_alpha   = 82;
     p.max_row_gap    = 4;
     p.max_hold_frames = 5;
+    p.tracking_lateral_gain_x100 = 180; // K_e = 1.80
+    p.tracking_heading_gain_x100 = 200; // K_theta = 2.00
+    p.tracking_max_delta_mmps = 80;
     return p;
 }
 

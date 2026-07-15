@@ -29,6 +29,9 @@ typedef struct {
     uint16_t lookahead_y;
     bool smooth_filter, morph_clean;
     uint8_t smooth_alpha, max_row_gap, max_hold_frames;
+    // Runtime visual steering law: gains are scaled by 100, speed limit is mm/s.
+    uint16_t tracking_lateral_gain_x100, tracking_heading_gain_x100;
+    uint16_t tracking_max_delta_mmps;
 } VisionParams;
 
 typedef struct {

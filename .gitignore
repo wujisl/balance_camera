@@ -11,6 +11,7 @@ venv_host/
 tools/__pycache__/
 tools/log/*.txt
 tools/records/*.csv
+tools/log/*.csv
 **/__pycache__/
 *.py[cod]
 snapshot_*.jpg

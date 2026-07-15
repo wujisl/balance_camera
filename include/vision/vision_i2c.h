@@ -20,6 +20,7 @@
 #define VISION_TRACKING_FLAG_HELD 0x02
 #define VISION_TRACKING_FLAG_CALIBRATED 0x04
 #define VISION_TRACKING_FLAG_QUALITY_OK 0x08
+#define VISION_TRACKING_FLAG_FOUND 0x10
 
 #pragma pack(push, 1)
 typedef struct {
@@ -31,7 +32,7 @@ typedef struct {
     uint8_t magic, version; uint16_t vision_sequence, chassis_sequence; uint8_t flags;
     int16_t lateral_error_mm, heading_error_cdeg, curvature_milliper_m, delta_speed_target_mmps;
     uint8_t quality, valid_rows, missed_frames; uint16_t lookahead_mm;
-    uint8_t threshold_used, reserved[2], crc8;
+    uint8_t threshold_used; int16_t target_x; uint8_t crc8;
 } VisionTrackingPacket;
 #pragma pack(pop)
 static_assert(sizeof(VisionChassisPacket) == VISION_I2C_CHASSIS_PACKET_SIZE, "Chassis packet must be 20 bytes");

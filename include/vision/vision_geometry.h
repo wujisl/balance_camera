@@ -27,7 +27,8 @@ typedef struct {
     uint8_t quality;
 } VisionTrackingGeometry;
 
-bool vision_geometry_compute(const VisionResult *result, uint16_t lookahead_y,
+bool vision_geometry_compute(const VisionResult *result, const VisionParams *params,
+                             uint16_t lookahead_y,
                              uint16_t image_width, uint16_t image_height,
                              const VisionChassisState *chassis,
                              VisionTrackingGeometry *geometry);

@@ -1,0 +1,14 @@
+{
+  "format_version": 2,
+  "kind": "manual_track_alignment",
+  "image_width": 320,
+  "image_height": 240,
+  "roi_top": 60,
+  "roi_bottom": 236,
+  "lookahead_y": 112,
+  "x_zero": 162.2680412371134,
+  "theta_zero_deg": -0.9449993239990314,
+  "gain_lateral": 1.8,
+  "gain_heading": 2.0,
+  "max_delta_speed_mps": 0.08
+}

@@ -89,10 +89,14 @@ static size_t          g_jpeg_len   = 0;         // 当前 JPEG 有效字节数
 static SemaphoreHandle_t g_jpeg_mutex = nullptr; // 保护共享缓冲区与运行参数
 static TaskHandle_t    g_capture_task = nullptr; // 后台抓帧任务句柄
 static volatile bool   g_capture_running = false;// 任务运行标志
+// Vision/I2C runs continuously. JPEG encoding is enabled only after a host
+// actually requests an image stream, so unattended tracking is not burdened
+// by needless software JPEG work and UDP broadcasts.
+static volatile bool   g_stream_enabled = false;
 
 static uint8_t         g_jpeg_quality = JPEG_QUALITY_DEFAULT;
 static uint32_t        g_send_interval_ms = 5;   // 每帧发送后让出 CPU 的时间
-static uint8_t         g_stream_divider = 2;     // 每 2 个视觉帧编码一张调试图，0=关闭图传
+static uint8_t         g_stream_divider = 1;     // Debug stream: encode every available vision frame.
 static uint32_t        g_frame_id = 0;           // UDP 帧号
 
 // -------------------------------------------------------------------------
@@ -249,6 +253,7 @@ static void parse_udp_commands(void)
     // 只要收到任何命令，就记录上位机 IP，后续改为单播发送
     g_target_ip   = udp_cmd.remoteIP();
     g_target_set  = true;
+    g_stream_enabled = true;
 
     int val = 0;
     if (sscanf(buf, "Q=%d", &val) == 1)
@@ -456,6 +461,26 @@ static void parse_udp_commands(void)
             write_vision_params(p);
         }
     }
+    else if (strncmp(buf, "K=", 2) == 0)
+    {
+        int lateral_x100 = 0, heading_x100 = 0, max_delta_mmps = 0;
+        if (sscanf(buf + 2, "%d,%d,%d", &lateral_x100, &heading_x100,
+                   &max_delta_mmps) == 3 &&
+            lateral_x100 >= 0 && lateral_x100 <= 400 &&
+            heading_x100 >= 0 && heading_x100 <= 400 &&
+            max_delta_mmps >= 0 && max_delta_mmps <= 200)
+        {
+            VisionParams p;
+            read_vision_params(p);
+            p.tracking_lateral_gain_x100 = (uint16_t)lateral_x100;
+            p.tracking_heading_gain_x100 = (uint16_t)heading_x100;
+            p.tracking_max_delta_mmps = (uint16_t)max_delta_mmps;
+            write_vision_params(p);
+            Serial.printf("[I] UDP cmd: track K_e=%.2f K_theta=%.2f max_dv=%dmm/s, target = ",
+                          lateral_x100 / 100.0F, heading_x100 / 100.0F, max_delta_mmps);
+            Serial.println(g_target_ip);
+        }
+    }
     else if (strncmp(buf, "W=", 2) == 0)
     {
         int wmin = 0, wmax = 0;
@@ -562,7 +587,7 @@ static void capture_task(void *param)
         // 视觉算法保持逐帧运行；JPEG 编码和 Wi-Fi 图传仅用于调试，允许降频或关闭。
         static uint32_t vision_frame_count = 0;
         vision_frame_count++;
-        if (stream_divider == 0 || (vision_frame_count % stream_divider) != 0)
+        if (!g_stream_enabled || stream_divider == 0 || (vision_frame_count % stream_divider) != 0)
         {
             esp_camera_fb_return(fb);
             vTaskDelay(1);
@@ -666,6 +691,7 @@ static void handle_frame(void)
 
 static void handle_stream(void)
 {
+    g_stream_enabled = true;
     if (g_jpeg_buf == nullptr || g_jpeg_mutex == nullptr)
     {
         http_server.send(503, "text/plain", "JPEG buffer not ready");
@@ -688,20 +714,31 @@ static void handle_stream(void)
     while (client.connected())
     {
         size_t len = 0;
+        uint8_t *snapshot = nullptr;
         if (xSemaphoreTake(g_jpeg_mutex, portMAX_DELAY) == pdTRUE)
         {
             len = g_jpeg_len;
             if (len > 0)
             {
-                char part_header[128];
-                int part_header_len = snprintf(part_header, sizeof(part_header),
-                    "\r\n--" PART_BOUNDARY "\r\n"
-                    "Content-Type: image/jpeg\r\n"
-                    "Content-Length: %u\r\n\r\n", len);
-                client.write(part_header, part_header_len);
-                client.write(g_jpeg_buf, len);
+                // Never perform a potentially slow TCP write while this lock
+                // is held.  Otherwise an HTTP client can freeze the capture
+                // task, which also freezes vision_process() and I2C updates.
+                snapshot = (uint8_t *)malloc(len);
+                if (snapshot != nullptr) memcpy(snapshot, g_jpeg_buf, len);
             }
             xSemaphoreGive(g_jpeg_mutex);
+        }
+
+        if (snapshot != nullptr)
+        {
+            char part_header[128];
+            int part_header_len = snprintf(part_header, sizeof(part_header),
+                "\r\n--" PART_BOUNDARY "\r\n"
+                "Content-Type: image/jpeg\r\n"
+                "Content-Length: %u\r\n\r\n", len);
+            client.write(part_header, part_header_len);
+            client.write(snapshot, len);
+            free(snapshot);
         }
 
         // 控制流速率，约 30 FPS 上限；实际由后台编码速率决定
