@@ -69,7 +69,7 @@ bool vision_geometry_compute(const VisionResult *result, const VisionParams *par
                             kVisionCalibration.image_width == image_width &&
                             kVisionCalibration.image_height == image_height;
     if (result == nullptr || params == nullptr || chassis == nullptr || !geometry->calibrated ||
-        !result->found || result->is_held || result->target_x < 0 ||
+        !result->found || result->is_held || result->target_x < 0 || result->target_y < 0 ||
         !chassis->wheel_speed_valid ||
         lookahead_y >= image_height || lookahead_y != kVisionCalibration.lookahead_y ||
         result->valid_rows < 8) {
@@ -78,8 +78,14 @@ bool vision_geometry_compute(const VisionResult *result, const VisionParams *par
 
     float target_u = 0.0F, ignored_v = 0.0F;
     float zero_u = 0.0F, zero_v = 0.0F;
-    if (!undistort_pixel((float)result->target_x, (float)lookahead_y, &target_u, &ignored_v) ||
-        !undistort_pixel(kVisionCalibration.x_zero, (float)lookahead_y, &zero_u, &zero_v)) {
+    const float target_y = (float)result->target_y;
+    const float theta_zero_rad = kVisionCalibration.theta_zero_deg *
+                                 (3.14159265358979323846F / 180.0F);
+    // Move the calibrated straight-line zero to the actual fallback row.
+    const float zero_x_at_target = kVisionCalibration.x_zero + tanf(theta_zero_rad) *
+                                   ((float)lookahead_y - target_y);
+    if (!undistort_pixel((float)result->target_x, target_y, &target_u, &ignored_v) ||
+        !undistort_pixel(zero_x_at_target, target_y, &zero_u, &zero_v)) {
         return true;
     }
     const float lateral_normalized = (target_u - zero_u) / (0.5F * (float)image_width);
@@ -91,10 +97,24 @@ bool vision_geometry_compute(const VisionResult *result, const VisionParams *par
     const float lateral_gain = (float)params->tracking_lateral_gain_x100 / 100.0F;
     const float heading_gain = (float)params->tracking_heading_gain_x100 / 100.0F;
     const float max_delta_mps = (float)params->tracking_max_delta_mmps / 1000.0F;
+    const float speed_feedback_gain =
+        (float)params->tracking_speed_feedback_gain_x100 / 100.0F;
     const float steering = lateral_gain * lateral_normalized + heading_gain * heading_rad;
     const float forward_speed = 0.5F * ((float)chassis->left_speed_mmps +
                                          (float)chassis->right_speed_mmps) / 1000.0F;
-    const float delta_mps = clampf(-forward_speed * steering, -max_delta_mps, max_delta_mps);
+    // Preserve the former visual range while reserving extra output for tire
+    // friction/differential-loop steady-state droop compensation.
+    const float nominal_limit = speed_feedback_gain > 0.0F
+        ? max_delta_mps / (1.0F + speed_feedback_gain * 0.6667F)
+        : max_delta_mps;
+    const float visual_delta_mps = clampf(-forward_speed * steering,
+                                          -nominal_limit, nominal_limit);
+    const float measured_delta_mps = ((float)chassis->right_speed_mmps -
+                                      (float)chassis->left_speed_mmps) / 1000.0F;
+    const float differential_error_mps = visual_delta_mps - measured_delta_mps;
+    const float delta_mps = clampf(visual_delta_mps +
+                                   speed_feedback_gain * differential_error_mps,
+                                   -max_delta_mps, max_delta_mps);
     // Legacy packet fields are retained for I2C compatibility.  Their debug
     // units are normalized-x*1000 and steering*1000 respectively, not metres.
     geometry->lateral_error_mm = clamp_i16(lateral_normalized * 1000.0F);

@@ -66,7 +66,7 @@ VisionParams vision_get_default_params(void)
     VisionParams p;
     p.mode           = VISION_MODE_PROCESSED; // 默认输出处理效果，方便上位机直接看到
     p.threshold      = 100;                   // 黑线白底推荐起点
-    p.roi_y1         = 60;                    // 23 cm~1.1 m 视距的保守起点
+    p.roi_y1         = 4;                     // Keep the far end of the short 18--28 cm view.
     p.roi_y2         = CAMERA_FRAME_HEIGHT - 4;
     p.min_line_width = 2;                     // 保留远端约 3 像素的黑线
     p.max_line_width = 64;                    // 过滤大片阴影/纸外深色区域
@@ -84,11 +84,12 @@ VisionParams vision_get_default_params(void)
     p.smooth_filter  = true;
     p.morph_clean    = true;
     p.smooth_alpha   = 82;
-    p.max_row_gap    = 4;
+    p.max_row_gap    = 8;
     p.max_hold_frames = 5;
     p.tracking_lateral_gain_x100 = 180; // K_e = 1.80
     p.tracking_heading_gain_x100 = 200; // K_theta = 2.00
-    p.tracking_max_delta_mmps = 80;
+    p.tracking_max_delta_mmps = 120;
+    p.tracking_speed_feedback_gain_x100 = 75;
     return p;
 }
 
@@ -127,6 +128,19 @@ static inline uint8_t rgb565_to_gray(const uint8_t *pix)
     return (uint8_t)((r8 * 77 + g8 * 150 + b8 * 29) >> 8);
 }
 
+static inline void rgb565_to_rgb888(const uint8_t *pix,
+                                    uint8_t *red, uint8_t *green, uint8_t *blue)
+{
+    const uint8_t high = pix[0];
+    const uint8_t low = pix[1];
+    const uint8_t r5 = high >> 3;
+    const uint8_t g6 = (uint8_t)(((high & 0x07) << 3) | (low >> 5));
+    const uint8_t b5 = low & 0x1F;
+    *red = (uint8_t)((r5 << 3) | (r5 >> 2));
+    *green = (uint8_t)((g6 << 2) | (g6 >> 4));
+    *blue = (uint8_t)((b5 << 3) | (b5 >> 2));
+}
+
 /**
  * @brief 判断一个像素是否属于“黑线”
  */
@@ -134,6 +148,31 @@ static inline bool is_line_pixel(uint8_t gray, uint8_t threshold, bool invert)
 {
     bool dark = (gray < threshold);
     return invert ? !dark : dark;
+}
+
+/**
+ * @brief Black-line colour mask.
+ *
+ * A grayscale-only threshold treats dark red printing as a black object.
+ * The track is close to neutral black, while red lettering has a large RGB
+ * channel spread.  Require both low luminance and low chroma so red text is
+ * rejected before connected-line tracking.
+ */
+static inline bool is_black_color_pixel(const uint8_t *rgb565,
+                                        uint8_t processed_gray,
+                                        uint8_t threshold)
+{
+    uint8_t r, g, b;
+    rgb565_to_rgb888(rgb565, &r, &g, &b);
+    const uint8_t maximum = max(r, max(g, b));
+    const uint8_t minimum = min(r, min(g, b));
+    const uint8_t chroma = maximum - minimum;
+    const uint16_t channel_limit_u16 = (uint16_t)threshold + 35U;
+    const uint8_t channel_limit = (uint8_t)(channel_limit_u16 < 170U
+        ? channel_limit_u16
+        : 170U);
+    const uint8_t chroma_limit = 38U;
+    return processed_gray < threshold && maximum <= channel_limit && chroma <= chroma_limit;
 }
 
 /**
@@ -753,6 +792,77 @@ static bool estimate_local_lookahead(const int16_t *xs, const int16_t *ys,
     return true;
 }
 
+// Dynamic lookahead for the very short installed view.  The legacy helper
+// required a point within 12 pixels of a fixed row, which made a still-visible
+// 65 cm arc invalid as soon as its far end left the frame.
+static bool estimate_dynamic_lookahead(const int16_t *xs, const int16_t *ys,
+                                       uint16_t n, uint16_t width,
+                                       uint16_t preferred_y,
+                                       int16_t *out_x, int16_t *out_y,
+                                       float *out_angle_deg)
+{
+    *out_x = -1;
+    *out_y = -1;
+    *out_angle_deg = 0.0F;
+    if (n < 6 || ys[0] - ys[n - 1] < 16) return false;
+
+    int16_t target_x = -1;
+    int16_t target_y = (int16_t)preferred_y;
+    for (uint16_t i = 0; i + 1 < n; ++i)
+    {
+        const int16_t y0 = ys[i];
+        const int16_t y1 = ys[i + 1];
+        if (y0 >= (int16_t)preferred_y && y1 <= (int16_t)preferred_y)
+        {
+            const int16_t dy = y1 - y0;
+            if (dy != 0)
+            {
+                const int32_t dx = (int32_t)(xs[i + 1] - xs[i]);
+                target_x = (int16_t)(xs[i] + dx * ((int16_t)preferred_y - y0) / dy);
+                break;
+            }
+        }
+    }
+
+    if (target_x < 0)
+    {
+        // Average the five farthest points.  They are fresh observations; no
+        // historical result is substituted here.
+        const uint16_t count = n < 5 ? n : 5;
+        int32_t sum_x = 0;
+        int32_t sum_y = 0;
+        for (uint16_t i = n - count; i < n; ++i)
+        {
+            sum_x += xs[i];
+            sum_y += ys[i];
+        }
+        target_x = (int16_t)(sum_x / count);
+        target_y = (int16_t)(sum_y / count);
+    }
+
+    if (target_x < 0) target_x = 0;
+    if (target_x >= (int16_t)width) target_x = (int16_t)width - 1;
+
+    const uint16_t near_count = n < 5 ? n : 5;
+    int32_t near_x_sum = 0;
+    int32_t near_y_sum = 0;
+    for (uint16_t i = 0; i < near_count; ++i)
+    {
+        near_x_sum += xs[i];
+        near_y_sum += ys[i];
+    }
+    const float near_x = (float)near_x_sum / (float)near_count;
+    const float near_y = (float)near_y_sum / (float)near_count;
+    float vertical_span = near_y - (float)target_y;
+    if (vertical_span < 1.0F) vertical_span = 1.0F;
+
+    *out_x = target_x;
+    *out_y = target_y;
+    *out_angle_deg = atan2f((float)target_x - near_x, vertical_span) *
+                     180.0F / (float)M_PI;
+    return true;
+}
+
 static void draw_centerline_segment(uint8_t *out_buf, uint16_t width, uint16_t height,
                                     int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 {
@@ -863,6 +973,7 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
     memset(result, 0, sizeof(VisionResult));
     result->center_x = -1;
     result->target_x = -1;
+    result->target_y = -1;
     result->center_y = (y1 + y2) / 2;
 
     // ---------- 1) 初始化输出缓冲 ----------
@@ -988,7 +1099,7 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
         return;
     }
 
-    // ---------- 6) 生成二值掩膜 ----------
+    // ---------- 6) 生成黑色颜色掩膜 ----------
     uint8_t *mask = tmp;
     for (uint16_t y = 0; y < height; ++y)
     {
@@ -997,7 +1108,12 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
         const uint8_t *crow = cur + (size_t)y * width;
         for (uint16_t x = 0; x < width; ++x)
         {
-            bool line = in_roi && is_line_pixel(crow[x], effective_thr, params->invert);
+            const uint8_t *source_pixel = &src[((size_t)y * width + x) * 2U];
+            // Inverted mode is retained for compatibility with white-line
+            // experiments. Normal black-line operation uses the colour mask.
+            bool line = in_roi && (params->invert
+                ? is_line_pixel(crow[x], effective_thr, true)
+                : is_black_color_pixel(source_pixel, crow[x], effective_thr));
             mrow[x] = line ? 255 : 0;
         }
     }
@@ -1027,7 +1143,17 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
     int32_t sum_x = 0;
     uint16_t valid_rows = 0;
     int16_t near_left = -1, near_right = -1;
-    int16_t predicted_x = g_vision_state.track_valid ? g_vision_state.last_result.center_x : (int16_t)(width / 2);
+    // Use the previous near segment, not the whole-line average, as the seed.
+    // On a bend the average is displaced toward the far side of the arc.
+    int16_t predicted_x = (int16_t)(width / 2);
+    if (g_vision_state.track_valid)
+    {
+        const VisionResult &last = g_vision_state.last_result;
+        if (last.line_left >= 0 && last.line_right >= last.line_left)
+            predicted_x = (last.line_left + last.line_right) / 2;
+        else if (last.center_x >= 0)
+            predicted_x = last.center_x;
+    }
     int16_t previous_x = predicted_x;
     uint8_t gaps = 0;
     uint8_t max_gap = params->max_row_gap;
@@ -1053,8 +1179,21 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
         int16_t best_left = -1, best_right = -1;
         int best_score = 0x7FFFFFFF;
         int16_t seg_left = -1;
-        int16_t allowed_distance = (valid_rows == 0 && !g_vision_state.track_valid)
-                                      ? (int16_t)(width / 2) : (int16_t)(width / 6 + gaps * 4);
+        int16_t allowed_distance;
+        if (valid_rows == 0)
+        {
+            // Friction can shift the vehicle substantially between frames.
+            // Keep continuity preference but widen near-field reacquisition.
+            allowed_distance = g_vision_state.track_valid
+                ? (int16_t)(width / 4)
+                : (int16_t)(width / 2);
+        }
+        else
+        {
+            // Adjacent rows of a real track move gradually, including on the
+            // 65 cm arc. A much wider jump is more likely a printed character.
+            allowed_distance = (int16_t)(width / 10 + gaps * 3);
+        }
 
         for (uint16_t x = 0; x <= width; ++x)
         {
@@ -1120,9 +1259,16 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
     {
         smooth_centerline_5(centers_x, n_centers, smooth_x);
     }
-    uint16_t required_rows = (uint16_t)((y2 - y1) / 5);
-    if (required_rows < 8) required_rows = 8;
-    if (valid_rows >= required_rows)
+    uint16_t required_rows = (uint16_t)((y2 - y1) / 6);
+    if (required_rows < 20) required_rows = 20;
+    if (required_rows > 40) required_rows = 40;
+    const uint16_t vertical_span = n_centers >= 2
+        ? (uint16_t)abs((int)centers_y[0] - (int)centers_y[n_centers - 1])
+        : 0U;
+    uint16_t required_span = (uint16_t)((y2 - y1) / 6);
+    if (required_span < 32U) required_span = 32U;
+    if (required_span > 48U) required_span = 48U;
+    if (valid_rows >= required_rows && vertical_span >= required_span)
     {
         result->found = true;
         result->center_x = (int16_t)(sum_x / valid_rows);
@@ -1131,21 +1277,33 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
         result->valid_rows = valid_rows;
         uint16_t lookahead_y = params->lookahead_y;
         if (lookahead_y < y1 || lookahead_y >= y2) lookahead_y = y1 + (y2 - y1) / 4;
-        estimate_local_lookahead(smooth_x, centers_y, n_centers, width, lookahead_y,
-                                 &result->target_x, &result->angle_deg);
+        const bool target_valid = estimate_dynamic_lookahead(
+            smooth_x, centers_y, n_centers, width, lookahead_y,
+            &result->target_x, &result->target_y, &result->angle_deg);
+        if (!target_valid)
+        {
+            result->found = false;
+            result->target_x = -1;
+            result->target_y = -1;
+        }
 
-        if (g_vision_state.track_valid && params->smooth_alpha > 0 && params->smooth_alpha < 100)
+        if (result->found && g_vision_state.track_valid &&
+            params->smooth_alpha > 0 && params->smooth_alpha < 100)
         {
             float alpha = params->smooth_alpha / 100.0f;
             float beta = 1.0f - alpha;
             result->center_x = (int16_t)(alpha * result->center_x + beta * g_vision_state.last_result.center_x);
-            if (result->target_x >= 0 && g_vision_state.last_result.target_x >= 0)
+            if (result->target_x >= 0 && g_vision_state.last_result.target_x >= 0 &&
+                abs((int)result->target_y - (int)g_vision_state.last_result.target_y) <= 8)
                 result->target_x = (int16_t)(alpha * result->target_x + beta * g_vision_state.last_result.target_x);
             result->angle_deg = alpha * result->angle_deg + beta * g_vision_state.last_result.angle_deg;
         }
-        result->missed_frames = 0;
-        g_vision_state.last_result = *result;
-        g_vision_state.track_valid = true;
+        if (result->found)
+        {
+            result->missed_frames = 0;
+            g_vision_state.last_result = *result;
+            g_vision_state.track_valid = true;
+        }
     }
     else if (g_vision_state.track_valid &&
              g_vision_state.last_result.missed_frames < params->max_hold_frames)
@@ -1161,6 +1319,7 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
         reset_tracking_state();
         result->center_x = -1;
         result->target_x = -1;
+        result->target_y = -1;
         result->valid_rows = valid_rows;
         result->threshold_used = effective_thr;
         result->missed_frames = params->max_hold_frames < 255 ? params->max_hold_frames + 1 : 255;
@@ -1205,11 +1364,8 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
             // 前瞻点十字
             if (result->target_x >= 0)
             {
-                uint16_t ty = params->lookahead_y;
-                if (ty < y1 || ty >= y2)
-                {
-                    ty = y1 + (y2 - y1) / 4;
-                }
+                uint16_t ty = result->target_y >= 0 ? (uint16_t)result->target_y
+                                                    : params->lookahead_y;
                 for (int16_t d = -3; d <= 3; d++)
                 {
                     int16_t px = result->target_x + d;
@@ -1229,7 +1385,7 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
     if (now - last_print >= 200)
     {
         last_print = now;
-        Serial.printf("[Vision] mode=%u otsu_raw=%u thr=%u fg_x10pct=%u sep=%u held=%d miss=%u contrast=%u smooth=%d morph=%d alpha=%u roi=[%u,%u) w=[%u,%u] cx=%d target=%d angle=%.2f valid=%u\n",
+        Serial.printf("[Vision] mode=%u otsu_raw=%u thr=%u fg_x10pct=%u sep=%u held=%d miss=%u contrast=%u smooth=%d morph=%d alpha=%u roi=[%u,%u) w=[%u,%u] cx=%d target=(%d,%d) angle=%.2f valid=%u\n",
                       params->mode, otsu_stats.threshold, effective_thr, otsu_stats.foreground_x10pct,
                       otsu_stats.separation_x1000, result->is_held ? 1 : 0, result->missed_frames,
                       params->contrast100,
@@ -1238,7 +1394,7 @@ void vision_process(const camera_fb_t *fb, uint8_t *out_buf,
                       params->smooth_alpha,
                       y1, y2,
                       params->min_line_width, params->max_line_width,
-                      result->center_x, result->target_x, result->angle_deg,
+                      result->center_x, result->target_x, result->target_y, result->angle_deg,
                       valid_rows);
     }
 }

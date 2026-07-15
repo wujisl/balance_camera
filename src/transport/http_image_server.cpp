@@ -464,20 +464,28 @@ static void parse_udp_commands(void)
     else if (strncmp(buf, "K=", 2) == 0)
     {
         int lateral_x100 = 0, heading_x100 = 0, max_delta_mmps = 0;
-        if (sscanf(buf + 2, "%d,%d,%d", &lateral_x100, &heading_x100,
-                   &max_delta_mmps) == 3 &&
+        int speed_feedback_x100 = 0;
+        const int parsed = sscanf(buf + 2, "%d,%d,%d,%d", &lateral_x100,
+                                  &heading_x100, &max_delta_mmps,
+                                  &speed_feedback_x100);
+        if ((parsed == 3 || parsed == 4) &&
             lateral_x100 >= 0 && lateral_x100 <= 400 &&
             heading_x100 >= 0 && heading_x100 <= 400 &&
-            max_delta_mmps >= 0 && max_delta_mmps <= 200)
+            max_delta_mmps >= 0 && max_delta_mmps <= 200 &&
+            (parsed == 3 || (speed_feedback_x100 >= 0 && speed_feedback_x100 <= 200)))
         {
             VisionParams p;
             read_vision_params(p);
             p.tracking_lateral_gain_x100 = (uint16_t)lateral_x100;
             p.tracking_heading_gain_x100 = (uint16_t)heading_x100;
             p.tracking_max_delta_mmps = (uint16_t)max_delta_mmps;
+            if (parsed == 4)
+                p.tracking_speed_feedback_gain_x100 = (uint16_t)speed_feedback_x100;
             write_vision_params(p);
-            Serial.printf("[I] UDP cmd: track K_e=%.2f K_theta=%.2f max_dv=%dmm/s, target = ",
-                          lateral_x100 / 100.0F, heading_x100 / 100.0F, max_delta_mmps);
+            Serial.printf("[I] UDP cmd: track K_e=%.2f K_theta=%.2f max_dv=%dmm/s speed_fb=%.2f, target = ",
+                          lateral_x100 / 100.0F, heading_x100 / 100.0F,
+                          max_delta_mmps,
+                          p.tracking_speed_feedback_gain_x100 / 100.0F);
             Serial.println(g_target_ip);
         }
     }

@@ -104,7 +104,8 @@ def encode_udp_command(quality: int = None, interval_ms: int = None, stream_divi
     if max_hold_frames is not None:
         return f"H={max_hold_frames}\n".encode("ascii")
     if tracking_tuning is not None:
-        return f"K={tracking_tuning[0]},{tracking_tuning[1]},{tracking_tuning[2]}\n".encode("ascii")
+        return (f"K={tracking_tuning[0]},{tracking_tuning[1]},"
+                f"{tracking_tuning[2]},{tracking_tuning[3]}\n").encode("ascii")
     return b""
 
 
@@ -625,9 +626,9 @@ class BalanceTelemetryWorker(QThread):
     @staticmethod
     def _parse_telemetry(text: str):
         parts = text.split(",")
-        if parts[0:2] not in (["T", "1"], ["T", "2"], ["T", "3"], ["T", "5"], ["T", "6"], ["T", "7"]):
+        if parts[0:2] not in (["T", "1"], ["T", "2"], ["T", "3"], ["T", "5"], ["T", "6"], ["T", "7"], ["T", "8"], ["T", "9"]):
             return None
-        expected_fields = {"1": 31, "2": 33, "3": 40, "5": 50, "6": 53, "7": 54}[parts[1]]
+        expected_fields = {"1": 31, "2": 33, "3": 40, "5": 50, "6": 53, "7": 54, "8": 55, "9": 57}[parts[1]]
         if len(parts) != expected_fields:
             return None
         try:
@@ -635,7 +636,7 @@ class BalanceTelemetryWorker(QThread):
             # T,7 retains the extended v5/v6 fields and appends the vision
             # hand-off status.  Treating it as the old compact layout makes
             # the UI display the target only and hides the real turn feedback.
-            rich = parts[1] in ("5", "6", "7")
+            rich = parts[1] in ("5", "6", "7", "8", "9")
             return {
                 "telemetry_version": int(parts[1]),
                 "sequence": int(parts[2]), "timestamp_ms": int(parts[3]),
@@ -668,10 +669,13 @@ class BalanceTelemetryWorker(QThread):
                 "turn_kp": values[37] if rich else None,
                 "turn_ki": values[38] if rich else None,
                 "turn_max": values[39] if rich else None,
-                "vision_tracking": bool(int(values[43])) if parts[1] in ("6", "7") else None,
-                "vision_fresh": bool(int(values[44])) if parts[1] in ("6", "7") else None,
-                "vision_accepted": bool(int(values[45])) if parts[1] == "7" else None,
-                "vision_dv": values[46] if parts[1] == "7" else (values[45] if parts[1] == "6" else None),
+                "vision_tracking": bool(int(values[43])) if parts[1] in ("6", "7", "8", "9") else None,
+                "vision_fresh": bool(int(values[44])) if parts[1] in ("6", "7", "8", "9") else None,
+                "vision_accepted": bool(int(values[45])) if parts[1] in ("7", "8", "9") else None,
+                "vision_dv": values[46] if parts[1] in ("7", "8", "9") else (values[45] if parts[1] == "6" else None),
+                "vision_period": values[47] if parts[1] in ("8", "9") else None,
+                "vision_filter": bool(int(values[48])) if parts[1] == "9" else None,
+                "vision_max_step": values[49] if parts[1] == "9" else None,
             }
         except ValueError:
             return None
@@ -707,13 +711,13 @@ class CalibrationImageLabel(QLabel):
 
 
 class VisionI2cDebugDialog(QDialog):
-    """Dedicated view for the board's mirrored [VISION] serial diagnostics."""
+    """Dedicated view for the board's mirrored [I2C] diagnostics."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("循迹 I2C 状态")
         self.resize(760, 430)
         layout = QVBoxLayout(self)
-        self.summary = QLabel("等待主板 [VISION] 状态；连接主板后每 0.5 s 更新。")
+        self.summary = QLabel("等待主板 [I2C] 状态；新版固件每 0.1 s 更新。")
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.log_view = QTextEdit()
@@ -733,7 +737,8 @@ class VisionI2cDebugDialog(QDialog):
         self.log_view.append(f"[{timestamp}] {line}")
         self._write_csv_log(timestamp, line)
         self.summary.setText(
-            "相机 I2C 数据来自主板串口镜像。关注：i2c=OK、valid=1、cal=1、dv 为目标轮速差(mm/s)、q 为质量。"
+            "dv=相机原始目标，conditioned_dv=限频滤波缓存，cmd_dv=当前真正写入差速环的目标，"
+            "measured_dv=编码器实测右轮减左轮；单位均为 mm/s。"
         )
 
     def _start_csv_log(self):
@@ -745,9 +750,10 @@ class VisionI2cDebugDialog(QDialog):
             self._csv_file = self._csv_path.open("w", encoding="utf-8-sig", newline="")
             self._csv_writer = csv.writer(self._csv_file)
             self._csv_writer.writerow([
-                "timestamp", "source", "vision_sequence", "chassis_sequence", "found", "valid", "held",
-                "calibrated", "quality_ok", "rows", "missed_frames", "target_x", "delta_speed_mmps",
-                "quality", "tracking_enabled", "wheel_speed_valid", "raw_line",
+                "timestamp", "track_valid", "camera_delta_speed_mps",
+                "applied_delta_speed_mps", "left_wheel_speed_mps",
+                "right_wheel_speed_mps", "measured_delta_speed_mps",
+                "vehicle_speed_mps", "target_speed_mps",
             ])
             self._csv_file.flush()
         except OSError:
@@ -762,13 +768,22 @@ class VisionI2cDebugDialog(QDialog):
                 key, value = token.split("=", 1)
                 fields[key] = value
         try:
+            def mmps_to_mps(name: str):
+                try:
+                    return f"{float(fields[name]) / 1000.0:.6f}"
+                except (KeyError, ValueError):
+                    return ""
+
             self._csv_writer.writerow([
-                timestamp, "I2C" if line.startswith("[I2C]") else "VISION",
-                fields.get("vseq", ""), fields.get("cseq", ""), fields.get("found", ""),
-                fields.get("valid", ""), fields.get("held", ""), fields.get("cal", ""),
-                fields.get("quality_ok", ""), fields.get("rows", ""), fields.get("miss", ""),
-                fields.get("target", ""), fields.get("dv", ""), fields.get("q", ""),
-                fields.get("track_en", fields.get("enabled", "")), fields.get("wheel_ok", ""), line,
+                timestamp,
+                fields.get("valid", ""),
+                mmps_to_mps("dv"),
+                mmps_to_mps("cmd_dv"),
+                fields.get("vl", ""),
+                fields.get("vr", ""),
+                mmps_to_mps("measured_dv"),
+                fields.get("vavg", ""),
+                fields.get("vtarget", ""),
             ])
             self._csv_file.flush()
         except OSError:
@@ -1049,7 +1064,7 @@ class MainWindow(QMainWindow):
         roi_grid.addWidget(QLabel("断行 / 保持帧:"), 6, 2)
         self.spin_row_gap = QSpinBox()
         self.spin_row_gap.setRange(0, 30)
-        self.spin_row_gap.setValue(4)
+        self.spin_row_gap.setValue(8)
         roi_grid.addWidget(self.spin_row_gap, 6, 3)
         roi_grid.addWidget(QLabel("保持帧数:"), 7, 2)
         self.spin_hold_frames = QSpinBox()
@@ -1062,13 +1077,13 @@ class MainWindow(QMainWindow):
         self.spin_lookahead_y = QSpinBox()
         self.spin_lookahead_y.setRange(0, 480)
         self.spin_lookahead_y.setValue(112)
-        self.spin_lookahead_y.setToolTip("23 cm~1.1 m 视距下的初始值；应按实测距离标定")
+        self.spin_lookahead_y.setToolTip("优先前瞻行；弯道到不了该行时会自动退到最远可靠可见点")
         roi_grid.addWidget(self.spin_lookahead_y, 8, 1)
 
         roi_grid.addWidget(QLabel("ROI 上边界:"), 9, 0)
         self.spin_roi_y1 = QSpinBox()
         self.spin_roi_y1.setRange(0, 480)
-        self.spin_roi_y1.setValue(60)
+        self.spin_roi_y1.setValue(4)
         roi_grid.addWidget(self.spin_roi_y1, 9, 1)
 
         roi_grid.addWidget(QLabel("ROI 下边界:"), 9, 2)
@@ -1081,7 +1096,7 @@ class MainWindow(QMainWindow):
         self.spin_min_width = QSpinBox()
         self.spin_min_width.setRange(0, 320)
         self.spin_min_width.setValue(2)
-        self.spin_min_width.setToolTip("最远 1.1m 黑线预计约 3~5 像素，保留 2 像素下限")
+        self.spin_min_width.setToolTip("短视野远端仍保留 2 像素下限，避免漏掉弯道边缘黑线")
         roi_grid.addWidget(self.spin_min_width, 10, 1)
 
         roi_grid.addWidget(QLabel("最大线宽:"), 10, 2)
@@ -1108,9 +1123,17 @@ class MainWindow(QMainWindow):
         roi_grid.addWidget(QLabel("目标转差限幅 (mm/s):"), 12, 0)
         self.spin_track_max_delta = QSpinBox()
         self.spin_track_max_delta.setRange(0, 200)
-        self.spin_track_max_delta.setValue(80)
+        self.spin_track_max_delta.setValue(120)
         self.spin_track_max_delta.setToolTip("相机输出的左右目标线速度差绝对值上限；每次最多增加 10 mm/s")
         roi_grid.addWidget(self.spin_track_max_delta, 12, 1)
+
+        roi_grid.addWidget(QLabel("实测转差不足补偿 x100:"), 12, 2)
+        self.spin_track_speed_feedback = QSpinBox()
+        self.spin_track_speed_feedback.setRange(0, 200)
+        self.spin_track_speed_feedback.setValue(75)
+        self.spin_track_speed_feedback.setToolTip(
+            "按视觉目标与编码器实测转差之差提高给定；0=关闭，75=补偿0.75倍")
+        roi_grid.addWidget(self.spin_track_speed_feedback, 12, 3)
 
         self.btn_apply_vision = QPushButton("下发算法参数")
         self.btn_apply_vision.setToolTip("将阈值、ROI、线宽、流模式、CLAHE 对比度增强、Otsu、边缘阈值、平滑滤波、形态学清理、平滑系数下发到 ESP32")
@@ -1304,6 +1327,9 @@ class MainWindow(QMainWindow):
             ("turn_kp", "转差环 Kp", 1.0, 4),
             ("turn_ki", "转差环 Ki", 0.0, 4),
             ("turn_max", "最大转向输出 (0–1)", 0.20, 3),
+            ("vision_period", "视觉转差更新间隔 (ms)", 400.0, 0),
+            ("vision_max_step", "单次转差最大变化 (mm/s, 0=不限)", 0.0, 0),
+            ("vision_curve_hold_mmps", "弯道锁存测试转差 (mm/s)", 120.0, 0),
         ]
         for index, (key, title, value, decimals) in enumerate(tuning_fields):
             row, column = divmod(index, 3)
@@ -1322,6 +1348,17 @@ class MainWindow(QMainWindow):
             elif key == "turn_ki":
                 spin.setRange(0.0, 2.0)
                 spin.setSingleStep(0.01)
+            elif key == "vision_period":
+                # 仅限制相机转差给定的更新频率，不影响 I2C 50 Hz 状态交换。
+                # 默认 400 ms；I2C 仍以 50 Hz 向加权滑动窗口提供样本。
+                spin.setRange(100.0, 5000.0)
+                spin.setSingleStep(100.0)
+            elif key == "vision_max_step":
+                spin.setRange(0.0, 200.0)
+                spin.setSingleStep(5.0)
+            elif key == "vision_curve_hold_mmps":
+                spin.setRange(20.0, 200.0)
+                spin.setSingleStep(10.0)
             elif key == "max_pitch":
                 spin.setRange(0.0, 15.0)
                 spin.setSingleStep(0.1)
@@ -1338,12 +1375,21 @@ class MainWindow(QMainWindow):
         )
         self.btn_apply_balance_loop_tuning.clicked.connect(self.apply_balance_loop_tuning)
         self.btn_apply_balance_loop_tuning.setEnabled(False)
-        tuning_grid.addWidget(self.btn_apply_balance_loop_tuning, 4, 0, 1, 3)
+        self.chk_vision_filter = QCheckBox("启用视觉转差加权滑动滤波")
+        self.chk_vision_filter.setChecked(True)
+        self.chk_vision_filter.setToolTip("最近5个有效相机dv按1:2:3:4:5加权，最新样本权重最高；关闭后采用最新dv")
+        tuning_grid.addWidget(self.chk_vision_filter, 5, 0, 1, 3)
+        self.chk_vision_curve_hold = QCheckBox("弯道失线后保持最大转差")
+        self.chk_vision_curve_hold.setChecked(True)
+        self.chk_vision_curve_hold.setToolTip(
+            "连续两帧确认方向后，valid=0 时按该方向保持最大转差；valid=1 后立即恢复视觉给定")
+        tuning_grid.addWidget(self.chk_vision_curve_hold, 5, 3, 1, 3)
+        tuning_grid.addWidget(self.btn_apply_balance_loop_tuning, 6, 0, 1, 3)
 
         self.btn_apply_balance_tuning = QPushButton("应用全部参数（含速度 / 转差环）")
         self.btn_apply_balance_tuning.clicked.connect(self.apply_balance_tuning)
         self.btn_apply_balance_tuning.setEnabled(False)
-        tuning_grid.addWidget(self.btn_apply_balance_tuning, 4, 3, 1, 3)
+        tuning_grid.addWidget(self.btn_apply_balance_tuning, 6, 3, 1, 3)
         layout.addWidget(tuning_group)
 
         console_group = QGroupBox("主板串口日志镜像")
@@ -1679,6 +1725,11 @@ class MainWindow(QMainWindow):
             ("balance", "max_motor", "max_motor"), ("speed", "max_pitch", "max_pitch"),
             ("turn", "kp", "turn_kp"), ("turn", "ki", "turn_ki"),
             ("turn", "max", "turn_max"),
+            ("vision", "period_ms", "vision_period"),
+            ("vision", "max_step_mmps", "vision_max_step"),
+            ("vision", "filter", "vision_filter"),
+            ("vision", "curve_hold_mmps", "vision_curve_hold_mmps"),
+            ("vision", "curve_hold", "vision_curve_hold"),
         ]
         self._send_tuning_commands(
             command_fields, "已发送平衡、速度、转差环参数与输出限幅，等待主板 ACK 与遥测回读"
@@ -1702,7 +1753,12 @@ class MainWindow(QMainWindow):
         self.btn_apply_balance_tuning.setEnabled(False)
         for domain, parameter, key in command_fields:
             self.balance_command_sequence += 1
-            value = self.balance_tuning_spins[key].value()
+            if key == "vision_filter":
+                value = 1.0 if self.chk_vision_filter.isChecked() else 0.0
+            elif key == "vision_curve_hold":
+                value = 1.0 if self.chk_vision_curve_hold.isChecked() else 0.0
+            else:
+                value = self.balance_tuning_spins[key].value()
             self.balance_pending_tuning[key] = value
             self.balance_pending_sequences[self.balance_command_sequence] = {
                 "key": key, "domain": domain, "parameter": parameter, "value": value,
@@ -1932,7 +1988,10 @@ class MainWindow(QMainWindow):
             # controls. Periodic telemetry is display data, not an authority
             # to overwrite an operator's pending/manual tuning values.
             for key in self.balance_tuning_spins:
-                self.balance_tuning_spins[key].setValue(telemetry[key])
+                if telemetry.get(key) is not None:
+                    self.balance_tuning_spins[key].setValue(telemetry[key])
+            if telemetry.get("vision_filter") is not None:
+                self.chk_vision_filter.setChecked(telemetry["vision_filter"])
             self.balance_tuning_loaded = True
             self.btn_apply_balance_loop_tuning.setEnabled(True)
             self.btn_apply_balance_tuning.setEnabled(True)
@@ -1993,7 +2052,12 @@ class MainWindow(QMainWindow):
             return
 
         self.balance_pending_tuning.pop(key, None)
-        self.balance_tuning_spins[key].setValue(actual_value)
+        if key == "vision_filter":
+            self.chk_vision_filter.setChecked(actual_value >= 0.5)
+        elif key == "vision_curve_hold":
+            self.chk_vision_curve_hold.setChecked(actual_value >= 0.5)
+        else:
+            self.balance_tuning_spins[key].setValue(actual_value)
         self.log(f"参数已由主板 ACK 确认：{key}={actual_value:.5f}")
         self._finish_tuning_transaction()
 
@@ -2013,7 +2077,7 @@ class MainWindow(QMainWindow):
     def on_balance_console_line(self, line: str):
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         self.balance_console_log.append(f"[{timestamp}] {line}")
-        if line.startswith("[VISION]") or line.startswith("[I2C]"):
+        if line.startswith("[I2C]"):
             if getattr(self, "vision_i2c_debug_dialog", None) is None:
                 self.vision_i2c_debug_dialog = VisionI2cDebugDialog(self)
             self.vision_i2c_debug_dialog.append_line(line)
@@ -2169,6 +2233,7 @@ class MainWindow(QMainWindow):
         track_lateral_gain = self.spin_track_lateral_gain.value()
         track_heading_gain = self.spin_track_heading_gain.value()
         track_max_delta = self.spin_track_max_delta.value()
+        track_speed_feedback = self.spin_track_speed_feedback.value()
 
         self.worker.send_command(encode_udp_command(mode=mode))
         self.worker.send_command(encode_udp_command(threshold=threshold))
@@ -2188,14 +2253,15 @@ class MainWindow(QMainWindow):
         self.worker.send_command(encode_udp_command(max_row_gap=row_gap))
         self.worker.send_command(encode_udp_command(max_hold_frames=hold_frames))
         self.worker.send_command(encode_udp_command(
-            tracking_tuning=(track_lateral_gain, track_heading_gain, track_max_delta)))
+            tracking_tuning=(track_lateral_gain, track_heading_gain,
+                             track_max_delta, track_speed_feedback)))
         self.log(
             f"Sent UDP cmd: M={mode}, T={threshold}, R={y1},{y2}, Y={lookahead_y}, "
             f"W={wmin},{wmax}, G={contrast100}, O={int(otsu)}, "
             f"L={otsu_min},{otsu_max}, J={otsu_step}, A={otsu_alpha}, P={fg_min},{fg_max}, "
             f"E={edge_thr}, F={int(smooth)}, C={int(morph)}, S={smooth_alpha}, "
             f"D={row_gap}, H={hold_frames}, "
-            f"K={track_lateral_gain},{track_heading_gain},{track_max_delta}"
+            f"K={track_lateral_gain},{track_heading_gain},{track_max_delta},{track_speed_feedback}"
         )
 
     # -----------------------------------------------------------------------

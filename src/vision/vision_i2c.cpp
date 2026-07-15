@@ -129,11 +129,11 @@ void vision_i2c_publish(const VisionResult *result, const VisionParams *params,
     const uint32_t now = millis();
     if (now - g_last_log_ms >= 1000U) {
         g_last_log_ms = now;
-        Serial.printf("[I2C] vseq=%u cseq=%u found=%u held=%u rows=%u target=%d track_en=%u wheel_ok=%u "
+        Serial.printf("[I2C] vseq=%u cseq=%u found=%u held=%u rows=%u target=(%d,%d) track_en=%u wheel_ok=%u "
                       "vL=%d vR=%d x=%d y=%u k=%d dv=%d q=%u flags=0x%02X\n",
                       packet.vision_sequence, packet.chassis_sequence,
                       result->found ? 1U : 0U, result->is_held ? 1U : 0U, result->valid_rows,
-                      result->target_x, chassis.tracking_enabled ? 1U : 0U,
+                      result->target_x, result->target_y, chassis.tracking_enabled ? 1U : 0U,
                       chassis.wheel_speed_valid ? 1U : 0U, chassis.left_speed_mmps, chassis.right_speed_mmps,
                       packet.lateral_error_mm, packet.lookahead_mm,
                       packet.curvature_milliper_m, packet.delta_speed_target_mmps,

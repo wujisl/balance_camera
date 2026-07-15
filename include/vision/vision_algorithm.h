@@ -32,6 +32,8 @@ typedef struct {
     // Runtime visual steering law: gains are scaled by 100, speed limit is mm/s.
     uint16_t tracking_lateral_gain_x100, tracking_heading_gain_x100;
     uint16_t tracking_max_delta_mmps;
+    // Compensates measured right-minus-left differential-speed droop.
+    uint16_t tracking_speed_feedback_gain_x100;
 } VisionParams;
 
 typedef struct {
@@ -39,6 +41,8 @@ typedef struct {
     uint16_t valid_rows;
     bool found;
     int16_t target_x;
+    // Row actually used by the dynamic lookahead estimator.
+    int16_t target_y;
     float angle_deg;
     uint8_t threshold_used;
     bool is_held;
