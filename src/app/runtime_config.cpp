@@ -83,7 +83,10 @@ CameraRuntimeConfig camera_default_config()
     c.curve_enter_ms = 80;
     c.curve_exit_ms = 250;
     c.reverse_confirm_ms = 120;
-    c.attack_filter_ms = 80;
+    // Curve command growth: with a ~20 ms vision period, 80 ms only moves
+    // about 20% of the remaining error per frame. 40 ms raises that to about
+    // 33%, allowing the target to establish before the short-view line exits.
+    c.attack_filter_ms = 40;
     c.release_filter_ms = 250;
     return c;
 }
@@ -237,4 +240,3 @@ void camera_status_set(const CameraRuntimeStatus &status)
     g_status = status;
     portEXIT_CRITICAL(&g_config_mux);
 }
-

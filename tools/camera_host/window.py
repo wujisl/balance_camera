@@ -49,7 +49,7 @@ GROUPS: List[Tuple[str, List[Field]]] = [
     ("路径状态机", [("curve_enter_ms", "同向弯道确认 (ms)", "int", 20, 2000),
                 ("curve_exit_ms", "弯道退出确认 (ms)", "int", 20, 3000),
                 ("reverse_confirm_ms", "方向反转确认 (ms)", "int", 20, 3000),
-                ("attack_filter_ms", "快速上升 (ms)", "int", 0, 3000),
+                ("attack_filter_ms", "弯道增长时间常数 (ms，越小越快)", "int", 0, 3000),
                 ("release_filter_ms", "缓慢释放 (ms)", "int", 0, 3000)]),
 ]
 
