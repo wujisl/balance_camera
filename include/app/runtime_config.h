@@ -50,7 +50,8 @@ struct CameraRuntimeConfig {
 
     uint16_t curve_enter_ms;
     uint16_t curve_exit_ms;
-    uint16_t reverse_confirm_ms;
+    uint16_t curve_memory_ms;
+    uint16_t s_reverse_confirm_ms;
     uint16_t attack_filter_ms;
     uint16_t release_filter_ms;
 };

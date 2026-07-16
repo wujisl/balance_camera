@@ -7,13 +7,39 @@
 
 namespace {
 constexpr uint32_t kBlobMagic = 0x43464732U;  // CFG2
-constexpr uint16_t kBlobVersion = 1U;
+constexpr uint16_t kBlobVersion = 2U;
+
+// Version 1 is kept only for one-time NVS migration.  Its layout must remain
+// identical to the runtime configuration used before temporal S-curve memory
+// was introduced.
+struct LegacyRuntimeConfigV1 {
+    uint8_t jpeg_quality, stream_fps, view_mode;
+    uint8_t fixed_threshold;
+    bool use_otsu;
+    uint8_t otsu_min, otsu_max, black_max_channel, chroma_max, local_contrast_min;
+    uint16_t roi_top, roi_bottom;
+    uint8_t min_line_width, max_line_width, max_row_gap, min_vertical_span, minimum_quality;
+    uint8_t straight_deadband_px;
+    uint16_t heading_deadband_cdeg, straight_max_delta_mmps, straight_filter_ms;
+    uint16_t curve_reference_delta_mmps, s_reference_delta_mmps, reference_speed_mmps;
+    uint16_t visual_trim_limit_mmps, maximum_delta_mmps;
+    uint16_t curve_enter_ms, curve_exit_ms, reverse_confirm_ms;
+    uint16_t attack_filter_ms, release_filter_ms;
+};
 
 struct StoredConfig {
     uint32_t magic;
     uint16_t version;
     uint16_t size;
     CameraRuntimeConfig config;
+    uint32_t checksum;
+};
+
+struct StoredConfigV1 {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    LegacyRuntimeConfigV1 config;
     uint32_t checksum;
 };
 
@@ -36,18 +62,53 @@ uint32_t checksum32(const uint8_t *data, size_t length)
 
 bool load_stored(CameraRuntimeConfig &config)
 {
-    StoredConfig blob = {};
-    if (g_preferences.getBytesLength("runtime") != sizeof(blob)) return false;
-    if (g_preferences.getBytes("runtime", &blob, sizeof(blob)) != sizeof(blob)) return false;
-    if (blob.magic != kBlobMagic || blob.version != kBlobVersion ||
-        blob.size != sizeof(CameraRuntimeConfig)) return false;
-    const uint32_t actual = checksum32(reinterpret_cast<const uint8_t *>(&blob.config),
-                                       sizeof(blob.config));
-    if (actual != blob.checksum) return false;
+    const size_t stored_length = g_preferences.getBytesLength("runtime");
+    if (stored_length == sizeof(StoredConfig)) {
+        StoredConfig blob = {};
+        if (g_preferences.getBytes("runtime", &blob, sizeof(blob)) != sizeof(blob)) return false;
+        if (blob.magic != kBlobMagic || blob.version != kBlobVersion ||
+            blob.size != sizeof(CameraRuntimeConfig)) return false;
+        const uint32_t actual = checksum32(reinterpret_cast<const uint8_t *>(&blob.config),
+                                           sizeof(blob.config));
+        if (actual != blob.checksum) return false;
+        String error;
+        if (!camera_config_validate(blob.config, error)) return false;
+        config = blob.config;
+        return true;
+    }
+    if (stored_length != sizeof(StoredConfigV1)) return false;
+    StoredConfigV1 old = {};
+    if (g_preferences.getBytes("runtime", &old, sizeof(old)) != sizeof(old)) return false;
+    if (old.magic != kBlobMagic || old.version != 1U ||
+        old.size != sizeof(LegacyRuntimeConfigV1)) return false;
+    const uint32_t actual = checksum32(reinterpret_cast<const uint8_t *>(&old.config),
+                                       sizeof(old.config));
+    if (actual != old.checksum) return false;
+    const LegacyRuntimeConfigV1 &v = old.config;
+    config = {};
+    config.jpeg_quality = v.jpeg_quality; config.stream_fps = v.stream_fps;
+    config.view_mode = v.view_mode; config.fixed_threshold = v.fixed_threshold;
+    config.use_otsu = v.use_otsu; config.otsu_min = v.otsu_min; config.otsu_max = v.otsu_max;
+    config.black_max_channel = v.black_max_channel; config.chroma_max = v.chroma_max;
+    config.local_contrast_min = v.local_contrast_min; config.roi_top = v.roi_top;
+    config.roi_bottom = v.roi_bottom; config.min_line_width = v.min_line_width;
+    config.max_line_width = v.max_line_width; config.max_row_gap = v.max_row_gap;
+    config.min_vertical_span = v.min_vertical_span; config.minimum_quality = v.minimum_quality;
+    config.straight_deadband_px = v.straight_deadband_px;
+    config.heading_deadband_cdeg = v.heading_deadband_cdeg;
+    config.straight_max_delta_mmps = v.straight_max_delta_mmps;
+    config.straight_filter_ms = v.straight_filter_ms;
+    config.curve_reference_delta_mmps = v.curve_reference_delta_mmps;
+    config.s_reference_delta_mmps = v.s_reference_delta_mmps;
+    config.reference_speed_mmps = v.reference_speed_mmps;
+    config.visual_trim_limit_mmps = v.visual_trim_limit_mmps;
+    config.maximum_delta_mmps = v.maximum_delta_mmps;
+    config.curve_enter_ms = v.curve_enter_ms; config.curve_exit_ms = v.curve_exit_ms;
+    config.curve_memory_ms = 900U;
+    config.s_reverse_confirm_ms = v.reverse_confirm_ms;
+    config.attack_filter_ms = v.attack_filter_ms; config.release_filter_ms = v.release_filter_ms;
     String error;
-    if (!camera_config_validate(blob.config, error)) return false;
-    config = blob.config;
-    return true;
+    return camera_config_validate(config, error);
 }
 } // namespace
 
@@ -82,7 +143,8 @@ CameraRuntimeConfig camera_default_config()
     c.maximum_delta_mmps = 120;
     c.curve_enter_ms = 80;
     c.curve_exit_ms = 250;
-    c.reverse_confirm_ms = 120;
+    c.curve_memory_ms = 900;
+    c.s_reverse_confirm_ms = 70;
     // Curve command growth: with a ~20 ms vision period, 80 ms only moves
     // about 20% of the remaining error per frame. 40 ms raises that to about
     // 33%, allowing the target to establish before the short-view line exits.
@@ -124,8 +186,10 @@ bool camera_config_validate(const CameraRuntimeConfig &c, String &error)
                  "curve_enter_ms must be 20..2000");
     CHECK_CONFIG(c.curve_exit_ms >= 20 && c.curve_exit_ms <= 3000,
                  "curve_exit_ms must be 20..3000");
-    CHECK_CONFIG(c.reverse_confirm_ms >= 20 && c.reverse_confirm_ms <= 3000,
-                 "reverse_confirm_ms must be 20..3000");
+    CHECK_CONFIG(c.curve_memory_ms >= 100 && c.curve_memory_ms <= 3000,
+                 "curve_memory_ms must be 100..3000");
+    CHECK_CONFIG(c.s_reverse_confirm_ms >= 20 && c.s_reverse_confirm_ms <= 1000,
+                 "s_reverse_confirm_ms must be 20..1000");
     CHECK_CONFIG(c.straight_filter_ms <= 3000 && c.attack_filter_ms <= 3000 &&
                  c.release_filter_ms <= 3000, "filter time must be 0..3000");
 #undef CHECK_CONFIG

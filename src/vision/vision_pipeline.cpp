@@ -43,6 +43,8 @@ struct ControlState {
     uint32_t evidence_since_ms = 0;
     uint32_t straight_since_ms = 0;
     uint32_t reverse_since_ms = 0;
+    uint32_t last_curve_seen_ms = 0;
+    uint32_t loss_since_ms = 0;
     uint32_t last_update_ms = 0;
     float filtered_delta = 0.0F;
     float filtered_speed_mmps = 0.0F;
@@ -326,72 +328,105 @@ float median3(float a, float b, float c)
 }
 
 void update_control(const CameraRuntimeConfig &config, const VisionChassisInput &chassis,
-                    bool measurement_valid, bool curve_evidence, bool s_evidence,
+                    bool measurement_valid, bool curve_evidence,
                     float straight_control, float curve_control,
                     int16_t near_error, int16_t far_error, int16_t heading_cdeg,
                     uint32_t now_ms, VisionPipelineResult &result)
 {
     if (!measurement_valid) {
-        g_control.state = VISION_PATH_LOST;
+        if (g_control.loss_since_ms == 0U) g_control.loss_since_ms = now_ms;
+        // A short loss is reported as LOST and sends no command, but it must
+        // not erase the last reliable curve direction.  That direction is the
+        // temporal evidence needed to recognise the opposite half of an S bend
+        // after the line is reacquired.
         g_control.evidence_sign = 0;
         g_control.evidence_since_ms = 0U;
         g_control.straight_since_ms = 0U;
         g_control.reverse_since_ms = 0U;
-        g_control.filtered_delta = 0.0F;
+        if (now_ms - g_control.loss_since_ms > config.curve_memory_ms) {
+            g_control.state = VISION_PATH_LOST;
+            g_control.last_curve_sign = 0;
+            g_control.last_curve_seen_ms = 0U;
+            g_control.filtered_delta = 0.0F;
+            g_control.raw_count = 0U;
+        }
         g_control.last_update_ms = now_ms;
-        g_control.raw_count = 0U;
         result.path_state = VISION_PATH_LOST;
         result.raw_delta_mmps = 0;
         result.feedforward_delta_mmps = 0;
         result.final_delta_mmps = 0;
         return;
     }
+    g_control.loss_since_ms = 0U;
 
     const bool in_deadband = abs(near_error) <= config.straight_deadband_px &&
                              abs(far_error) <= config.straight_deadband_px &&
                              abs(heading_cdeg) <= config.heading_deadband_cdeg;
     const int8_t sign = curve_control > 0.0F ? 1 : (curve_control < 0.0F ? -1 : 0);
 
+    if (g_control.last_curve_sign != 0 &&
+        now_ms - g_control.last_curve_seen_ms > config.curve_memory_ms) {
+        g_control.last_curve_sign = 0;
+        g_control.last_curve_seen_ms = 0U;
+        g_control.reverse_since_ms = 0U;
+    }
     if (g_control.state == VISION_PATH_LOST) g_control.state = VISION_PATH_STRAIGHT;
-    if (g_control.state == VISION_PATH_STRAIGHT) {
+
+    // S bends are recognised temporally: a reliable curve direction is kept
+    // across straight frames and short losses, then an opposite direction must
+    // remain stable for s_reverse_confirm_ms.  No single frame is required to
+    // contain both halves of the S shape.
+    const bool opposite_curve = curve_evidence && sign != 0 &&
+                                g_control.last_curve_sign != 0 &&
+                                sign != g_control.last_curve_sign;
+    bool reversal_confirmed = false;
+    if (opposite_curve) {
+        if (g_control.reverse_since_ms == 0U) g_control.reverse_since_ms = now_ms;
+        if (now_ms - g_control.reverse_since_ms >= config.s_reverse_confirm_ms) {
+            g_control.state = VISION_PATH_S_TRANSITION;
+            g_control.last_curve_sign = sign;
+            g_control.last_curve_seen_ms = now_ms;
+            g_control.reverse_since_ms = 0U;
+            g_control.evidence_sign = 0;
+            g_control.evidence_since_ms = 0U;
+            g_control.straight_since_ms = 0U;
+            // Do not let the three-sample median keep the previous curve
+            // direction after a confirmed S reversal.
+            g_control.raw_count = 0U;
+            reversal_confirmed = true;
+        }
+    } else {
+        g_control.reverse_since_ms = 0U;
+    }
+
+    if (!reversal_confirmed && !opposite_curve &&
+        g_control.state == VISION_PATH_STRAIGHT) {
         if (curve_evidence && sign != 0) {
             if (sign != g_control.evidence_sign) {
                 g_control.evidence_sign = sign;
                 g_control.evidence_since_ms = now_ms;
             } else if (now_ms - g_control.evidence_since_ms >= config.curve_enter_ms) {
-                g_control.state = s_evidence ? VISION_PATH_S_TRANSITION : VISION_PATH_CURVE;
+                g_control.state = VISION_PATH_CURVE;
                 g_control.last_curve_sign = sign;
+                g_control.last_curve_seen_ms = now_ms;
                 g_control.straight_since_ms = 0U;
             }
         } else {
             g_control.evidence_sign = 0;
             g_control.evidence_since_ms = 0U;
         }
-    } else {
+    } else if (!reversal_confirmed && !opposite_curve &&
+               g_control.state != VISION_PATH_STRAIGHT) {
         // A straight line can remain far from the zero line while the vehicle
         // is recovering. Lateral error must not keep curve feed-forward on.
         if (!curve_evidence) {
             if (g_control.straight_since_ms == 0U) g_control.straight_since_ms = now_ms;
             if (now_ms - g_control.straight_since_ms >= config.curve_exit_ms) {
                 g_control.state = VISION_PATH_STRAIGHT;
-                g_control.last_curve_sign = 0;
             }
         } else {
             g_control.straight_since_ms = 0U;
-        }
-        if (curve_evidence && sign != 0 && g_control.last_curve_sign != 0 &&
-            sign != g_control.last_curve_sign) {
-            if (g_control.reverse_since_ms == 0U) g_control.reverse_since_ms = now_ms;
-            if (now_ms - g_control.reverse_since_ms >= config.reverse_confirm_ms) {
-                g_control.state = VISION_PATH_S_TRANSITION;
-                g_control.last_curve_sign = sign;
-                g_control.reverse_since_ms = 0U;
-            }
-        } else {
-            g_control.reverse_since_ms = 0U;
-            if (s_evidence) g_control.state = VISION_PATH_S_TRANSITION;
-            else if (g_control.state == VISION_PATH_S_TRANSITION && curve_evidence)
-                g_control.state = VISION_PATH_CURVE;
+            if (sign == g_control.last_curve_sign) g_control.last_curve_seen_ms = now_ms;
         }
     }
 
@@ -668,15 +703,12 @@ bool vision_pipeline_process(const uint8_t *rgb565, uint8_t *display_rgb565,
         float curve_signal_px = fabsf(bend_px) >= kStrongBendPx ? bend_px : far_turn_px;
         if (!curve_evidence) curve_signal_px = 0.0F;
         const float curve_control = clamp_float(curve_signal_px / 12.0F, -1.5F, 1.5F);
-        const bool s_evidence = far_ok && near_turn_px * far_turn_px < 0.0F &&
-                                fabsf(near_turn_px) >= 3.0F &&
-                                fabsf(far_turn_px) >= 3.0F;
         result.valid = result.quality_ok && chassis.fresh && chassis.wheel_speed_valid &&
                        kVisionCalibration.intrinsics_valid &&
                        kVisionCalibration.alignment_valid &&
                        kVisionCalibration.image_width == width &&
                        kVisionCalibration.image_height == height;
-        update_control(config, chassis, result.valid, curve_evidence, s_evidence,
+        update_control(config, chassis, result.valid, curve_evidence,
                        straight_control, curve_control,
                        result.near_error_px, result.far_error_px,
                        result.heading_error_cdeg, now_ms, result);
@@ -684,7 +716,7 @@ bool vision_pipeline_process(const uint8_t *rgb565, uint8_t *display_rgb565,
         g_had_path = true;
     } else {
         result.valid = false;
-        update_control(config, chassis, false, false, false, 0.0F, 0.0F,
+        update_control(config, chassis, false, false, 0.0F, 0.0F,
                        0, 0, 0, now_ms, result);
         g_had_path = false;
         g_last_near_x = -1;

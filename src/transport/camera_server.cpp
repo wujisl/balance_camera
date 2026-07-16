@@ -124,7 +124,7 @@ String config_json(bool ok = true, const String &error = "")
     JSON_FIELD(curve_reference_delta_mmps); JSON_FIELD(s_reference_delta_mmps);
     JSON_FIELD(reference_speed_mmps); JSON_FIELD(visual_trim_limit_mmps);
     JSON_FIELD(maximum_delta_mmps); JSON_FIELD(curve_enter_ms); JSON_FIELD(curve_exit_ms);
-    JSON_FIELD(reverse_confirm_ms); JSON_FIELD(attack_filter_ms);
+    JSON_FIELD(curve_memory_ms); JSON_FIELD(s_reverse_confirm_ms); JSON_FIELD(attack_filter_ms);
     json += "\"release_filter_ms\":" + String(c.release_filter_ms) + "}";
 #undef JSON_FIELD
     json += ",\"calibration\":{\"intrinsics_valid\":";
@@ -192,7 +192,8 @@ bool parse_config(CameraRuntimeConfig &c, uint32_t &expected, String &error)
     READ_FIELD(s_reference_delta_mmps, uint16_t); READ_FIELD(reference_speed_mmps, uint16_t);
     READ_FIELD(visual_trim_limit_mmps, uint16_t); READ_FIELD(maximum_delta_mmps, uint16_t);
     READ_FIELD(curve_enter_ms, uint16_t); READ_FIELD(curve_exit_ms, uint16_t);
-    READ_FIELD(reverse_confirm_ms, uint16_t); READ_FIELD(attack_filter_ms, uint16_t);
+    READ_FIELD(curve_memory_ms, uint16_t); READ_FIELD(s_reverse_confirm_ms, uint16_t);
+    READ_FIELD(attack_filter_ms, uint16_t);
     READ_FIELD(release_filter_ms, uint16_t);
 #undef READ_FIELD
     return true;

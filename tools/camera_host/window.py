@@ -46,11 +46,12 @@ GROUPS: List[Tuple[str, List[Field]]] = [
                ("reference_speed_mmps", "参考速度 (mm/s)", "int", 20, 500),
                ("visual_trim_limit_mmps", "视觉附加修正 (mm/s)", "int", 0, 300),
                ("maximum_delta_mmps", "总转差上限 (mm/s)", "int", 0, 300)]),
-    ("路径状态机", [("curve_enter_ms", "同向弯道确认 (ms)", "int", 20, 2000),
-                ("curve_exit_ms", "弯道退出确认 (ms)", "int", 20, 3000),
-                ("reverse_confirm_ms", "方向反转确认 (ms)", "int", 20, 3000),
-                ("attack_filter_ms", "弯道增长时间常数 (ms，越小越快)", "int", 0, 3000),
-                ("release_filter_ms", "缓慢释放 (ms)", "int", 0, 3000)]),
+    ("路径状态判断", [("curve_enter_ms", "普通弯道确认 (ms)", "int", 20, 2000),
+                ("curve_exit_ms", "连续直线退出弯道 (ms)", "int", 20, 3000),
+                ("curve_memory_ms", "上一弯向记忆 (ms)", "int", 100, 3000),
+                ("s_reverse_confirm_ms", "S 弯反向确认 (ms)", "int", 20, 1000)]),
+    ("转差输出滤波", [("attack_filter_ms", "弯道增长时间常数 (ms，越小越快)", "int", 0, 3000),
+                ("release_filter_ms", "缓慢释放/反向时间常数 (ms)", "int", 0, 3000)]),
 ]
 
 
