@@ -1,0 +1,240 @@
+#include "app/runtime_config.h"
+
+#include <Preferences.h>
+#include <string.h>
+
+#include "config/camera_pins.h"
+
+namespace {
+constexpr uint32_t kBlobMagic = 0x43464732U;  // CFG2
+constexpr uint16_t kBlobVersion = 1U;
+
+struct StoredConfig {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    CameraRuntimeConfig config;
+    uint32_t checksum;
+};
+
+portMUX_TYPE g_config_mux = portMUX_INITIALIZER_UNLOCKED;
+CameraRuntimeConfig g_config = {};
+CameraRuntimeStatus g_status = {};
+uint32_t g_revision = 1U;
+bool g_saved = false;
+Preferences g_preferences;
+
+uint32_t checksum32(const uint8_t *data, size_t length)
+{
+    uint32_t value = 2166136261U;
+    for (size_t i = 0; i < length; ++i) {
+        value ^= data[i];
+        value *= 16777619U;
+    }
+    return value;
+}
+
+bool load_stored(CameraRuntimeConfig &config)
+{
+    StoredConfig blob = {};
+    if (g_preferences.getBytesLength("runtime") != sizeof(blob)) return false;
+    if (g_preferences.getBytes("runtime", &blob, sizeof(blob)) != sizeof(blob)) return false;
+    if (blob.magic != kBlobMagic || blob.version != kBlobVersion ||
+        blob.size != sizeof(CameraRuntimeConfig)) return false;
+    const uint32_t actual = checksum32(reinterpret_cast<const uint8_t *>(&blob.config),
+                                       sizeof(blob.config));
+    if (actual != blob.checksum) return false;
+    String error;
+    if (!camera_config_validate(blob.config, error)) return false;
+    config = blob.config;
+    return true;
+}
+} // namespace
+
+CameraRuntimeConfig camera_default_config()
+{
+    CameraRuntimeConfig c = {};
+    c.jpeg_quality = 30;
+    c.stream_fps = 15;
+    c.view_mode = CAMERA_VIEW_OVERLAY;
+    c.fixed_threshold = 100;
+    c.use_otsu = true;
+    c.otsu_min = 60;
+    c.otsu_max = 150;
+    c.black_max_channel = 170;
+    c.chroma_max = 38;
+    c.local_contrast_min = 18;
+    c.roi_top = 4;
+    c.roi_bottom = CAMERA_FRAME_HEIGHT - 4;
+    c.min_line_width = 2;
+    c.max_line_width = 64;
+    c.max_row_gap = 8;
+    c.min_vertical_span = 40;
+    c.minimum_quality = 45;
+    c.straight_deadband_px = 5;
+    c.heading_deadband_cdeg = 250;
+    c.straight_max_delta_mmps = 25;
+    c.straight_filter_ms = 200;
+    c.curve_reference_delta_mmps = 100;
+    c.s_reference_delta_mmps = 83;
+    c.reference_speed_mmps = 150;
+    c.visual_trim_limit_mmps = 20;
+    c.maximum_delta_mmps = 120;
+    c.curve_enter_ms = 80;
+    c.curve_exit_ms = 250;
+    c.reverse_confirm_ms = 120;
+    c.attack_filter_ms = 80;
+    c.release_filter_ms = 250;
+    return c;
+}
+
+bool camera_config_validate(const CameraRuntimeConfig &c, String &error)
+{
+#define CHECK_CONFIG(condition, message) do { if (!(condition)) { error = message; return false; } } while (0)
+    CHECK_CONFIG(c.jpeg_quality >= 10 && c.jpeg_quality <= 63, "jpeg_quality must be 10..63");
+    CHECK_CONFIG(c.stream_fps >= 1 && c.stream_fps <= 25, "stream_fps must be 1..25");
+    CHECK_CONFIG(c.view_mode <= CAMERA_VIEW_OVERLAY, "view_mode must be 0..2");
+    CHECK_CONFIG(c.otsu_min < c.otsu_max, "otsu_min must be below otsu_max");
+    CHECK_CONFIG(c.black_max_channel >= 40, "black_max_channel is too low");
+    CHECK_CONFIG(c.chroma_max <= 120, "chroma_max must be 0..120");
+    CHECK_CONFIG(c.local_contrast_min <= 100, "local_contrast_min must be 0..100");
+    CHECK_CONFIG(c.roi_top < c.roi_bottom && c.roi_bottom <= CAMERA_FRAME_HEIGHT,
+                 "ROI is outside the calibrated frame");
+    CHECK_CONFIG(c.min_line_width >= 1 && c.min_line_width < c.max_line_width &&
+                 c.max_line_width <= CAMERA_FRAME_WIDTH, "line width range is invalid");
+    CHECK_CONFIG(c.max_row_gap <= 20, "max_row_gap must be 0..20");
+    CHECK_CONFIG(c.min_vertical_span >= 16 && c.min_vertical_span <= CAMERA_FRAME_HEIGHT,
+                 "min_vertical_span must be 16..frame height");
+    CHECK_CONFIG(c.minimum_quality <= 100, "minimum_quality must be 0..100");
+    CHECK_CONFIG(c.straight_deadband_px <= 40, "straight_deadband_px must be 0..40");
+    CHECK_CONFIG(c.heading_deadband_cdeg <= 2000, "heading deadband must be <=20 degrees");
+    CHECK_CONFIG(c.straight_max_delta_mmps <= c.maximum_delta_mmps,
+                 "straight limit exceeds total limit");
+    CHECK_CONFIG(c.reference_speed_mmps >= 20 && c.reference_speed_mmps <= 500,
+                 "reference_speed_mmps must be 20..500");
+    CHECK_CONFIG(c.curve_reference_delta_mmps <= c.maximum_delta_mmps &&
+                 c.s_reference_delta_mmps <= c.maximum_delta_mmps,
+                 "curve reference exceeds total limit");
+    CHECK_CONFIG(c.visual_trim_limit_mmps <= c.maximum_delta_mmps &&
+                 c.maximum_delta_mmps <= 300, "delta limits are invalid");
+    CHECK_CONFIG(c.curve_enter_ms >= 20 && c.curve_enter_ms <= 2000,
+                 "curve_enter_ms must be 20..2000");
+    CHECK_CONFIG(c.curve_exit_ms >= 20 && c.curve_exit_ms <= 3000,
+                 "curve_exit_ms must be 20..3000");
+    CHECK_CONFIG(c.reverse_confirm_ms >= 20 && c.reverse_confirm_ms <= 3000,
+                 "reverse_confirm_ms must be 20..3000");
+    CHECK_CONFIG(c.straight_filter_ms <= 3000 && c.attack_filter_ms <= 3000 &&
+                 c.release_filter_ms <= 3000, "filter time must be 0..3000");
+#undef CHECK_CONFIG
+    error = "";
+    return true;
+}
+
+void camera_config_begin()
+{
+    g_preferences.begin("camera-v2", false);
+    CameraRuntimeConfig config;
+    const bool loaded = load_stored(config);
+    if (!loaded) config = camera_default_config();
+    portENTER_CRITICAL(&g_config_mux);
+    g_config = config;
+    g_revision = 1U;
+    g_saved = loaded;
+    g_status = {};
+    g_status.path_state = VISION_PATH_LOST;
+    portEXIT_CRITICAL(&g_config_mux);
+}
+
+CameraRuntimeConfig camera_config_get(uint32_t *revision, bool *saved)
+{
+    CameraRuntimeConfig config;
+    portENTER_CRITICAL(&g_config_mux);
+    config = g_config;
+    if (revision != nullptr) *revision = g_revision;
+    if (saved != nullptr) *saved = g_saved;
+    portEXIT_CRITICAL(&g_config_mux);
+    return config;
+}
+
+bool camera_config_apply(const CameraRuntimeConfig &config, uint32_t expected_revision,
+                         uint32_t &new_revision, String &error)
+{
+    if (!camera_config_validate(config, error)) return false;
+    portENTER_CRITICAL(&g_config_mux);
+    if (expected_revision != g_revision) {
+        new_revision = g_revision;
+        portEXIT_CRITICAL(&g_config_mux);
+        error = "revision conflict";
+        return false;
+    }
+    g_config = config;
+    g_revision++;
+    g_saved = false;
+    new_revision = g_revision;
+    portEXIT_CRITICAL(&g_config_mux);
+    return true;
+}
+
+bool camera_config_save(String &error)
+{
+    StoredConfig blob = {};
+    blob.magic = kBlobMagic;
+    blob.version = kBlobVersion;
+    blob.size = sizeof(CameraRuntimeConfig);
+    portENTER_CRITICAL(&g_config_mux);
+    blob.config = g_config;
+    portEXIT_CRITICAL(&g_config_mux);
+    blob.checksum = checksum32(reinterpret_cast<const uint8_t *>(&blob.config),
+                               sizeof(blob.config));
+    if (g_preferences.putBytes("runtime", &blob, sizeof(blob)) != sizeof(blob)) {
+        error = "failed to write NVS";
+        return false;
+    }
+    portENTER_CRITICAL(&g_config_mux);
+    g_saved = true;
+    portEXIT_CRITICAL(&g_config_mux);
+    error = "";
+    return true;
+}
+
+bool camera_config_reload(String &error)
+{
+    CameraRuntimeConfig config;
+    if (!load_stored(config)) {
+        error = "no valid saved config";
+        return false;
+    }
+    portENTER_CRITICAL(&g_config_mux);
+    g_config = config;
+    g_revision++;
+    g_saved = true;
+    portEXIT_CRITICAL(&g_config_mux);
+    error = "";
+    return true;
+}
+
+void camera_config_reset()
+{
+    portENTER_CRITICAL(&g_config_mux);
+    g_config = camera_default_config();
+    g_revision++;
+    g_saved = false;
+    portEXIT_CRITICAL(&g_config_mux);
+}
+
+CameraRuntimeStatus camera_status_get()
+{
+    CameraRuntimeStatus status;
+    portENTER_CRITICAL(&g_config_mux);
+    status = g_status;
+    portEXIT_CRITICAL(&g_config_mux);
+    return status;
+}
+
+void camera_status_set(const CameraRuntimeStatus &status)
+{
+    portENTER_CRITICAL(&g_config_mux);
+    g_status = status;
+    portEXIT_CRITICAL(&g_config_mux);
+}
+
